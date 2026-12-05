@@ -91,6 +91,17 @@ alter table papers enable row level security;
 alter table topics enable row level security;
 alter table user_interests enable row level security;
 
+-- ----------------------------------------------------------------------------
+-- Grants — the pipeline connects as service_role, which bypasses RLS but still
+-- needs table privileges (Supabase's default privileges do not always apply to
+-- tables created from the SQL editor). Idempotent.
+-- No grants for anon/authenticated yet: RLS has no policies, so they get no
+-- access. Stage 5 decides read access for the star-map.
+-- ----------------------------------------------------------------------------
+grant usage on schema public to service_role;
+grant select, insert, update, delete on all tables in schema public to service_role;
+grant usage, select on all sequences in schema public to service_role;
+
 -- Keep updated_at honest on manual edits (ingest sets it explicitly).
 create or replace function set_updated_at() returns trigger as $$
 begin
