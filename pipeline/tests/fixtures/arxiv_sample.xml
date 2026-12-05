@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title>ArXiv Query: search_query=cat:cs.LG OR cat:cs.CL OR cat:cs.CV OR cat:cs.AI</title>
+  <id>http://arxiv.org/</id>
+  <updated>2026-12-05T04:20:00Z</updated>
+
+  <entry>
+    <id>http://arxiv.org/abs/2401.12345v2</id>
+    <updated>2026-12-04T11:00:00Z</updated>
+    <published>2026-12-04T09:30:00Z</published>
+    <title>Understanding
+      Constellations   in Deep Representation Learning</title>
+    <summary>We study how cluster structure emerges in learned
+      representations, and propose a simple regulariser.
+
+      Experiments on four benchmarks show consistent gains.</summary>
+    <author>
+      <name>Ada Lovelace</name>
+    </author>
+    <author>
+      <name>Alan Turing</name>
+    </author>
+    <link href="http://arxiv.org/abs/2401.12345v2" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.12345v2" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.LG"/>
+    <category term="cs.LG"/>
+    <category term="cs.CL"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2401.12345v1</id>
+    <updated>2026-12-04T09:30:00Z</updated>
+    <published>2026-12-04T09:30:00Z</published>
+    <title>Understanding Constellations in Deep Representation Learning</title>
+    <summary>Earlier version of the same paper.</summary>
+    <author>
+      <name>Ada Lovelace</name>
+    </author>
+    <link href="http://arxiv.org/abs/2401.12345v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.12345v1" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.LG"/>
+    <category term="cs.LG"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2401.67890v1</id>
+    <updated>2026-12-03T18:00:00Z</updated>
+    <published>2026-12-03T18:00:00Z</published>
+    <title>A Star Map for Vision Transformers</title>
+    <summary>We visualise attention as a sky map.</summary>
+    <author>
+      <name>Grace Hopper</name>
+    </author>
+    <link href="http://arxiv.org/abs/2401.67890v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.67890v1" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.CV"/>
+    <category term="cs.CV"/>
+    <category term="cs.LG"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2310.54321v1</id>
+    <updated>2025-11-01T12:00:00Z</updated>
+    <published>2025-11-01T12:00:00Z</published>
+    <title>An Old Paper Outside The Window</title>
+    <summary>This entry must be filtered out by the date window.</summary>
+    <author>
+      <name>Old Author</name>
+    </author>
+    <link href="http://arxiv.org/abs/2310.54321v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2310.54321v1" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.AI"/>
+    <category term="cs.AI"/>
+  </entry>
+</feed>
