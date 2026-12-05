@@ -16,6 +16,9 @@ env/
 .coverage
 htmlcov/
 
+# --- Model cache (fastembed downloads) ------------------------------------
+.cache/
+
 # --- Node / Next.js (web/, Stage 5) --------------------------------------
 node_modules/
 .next/
