@@ -23,7 +23,7 @@ import math
 import os
 import sys
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from dotenv import load_dotenv
 
@@ -61,19 +61,26 @@ def chunked(items: Sequence[Any], size: int) -> Iterator[list[Any]]:
 
 
 def embedding_rows(
-    ids: Sequence[str], vectors: Sequence[Sequence[float]], dim: int = EMBEDDING_DIM
+    pending: Sequence[Mapping[str, Any]],
+    vectors: Sequence[Sequence[float]],
+    dim: int = EMBEDDING_DIM,
 ) -> list[dict[str, Any]]:
-    """Pair paper ids with their vectors into `{id, embedding}` upsert rows.
+    """Pair pending paper rows with their vectors into upsert rows.
 
-    Only these two columns are sent, so the upsert updates `embedding` alone
-    and never disturbs the paper's other fields.
+    The payload deliberately re-sends the table's NOT NULL columns
+    (title, published_at, url next to id): Postgres validates NOT NULL on the
+    incoming tuple *before* ON CONFLICT can resolve, so a payload containing
+    only {id, embedding} fails with 23502 even when the row already exists.
+    On conflict these columns are rewritten with the values just read and
+    `embedding` gets the new vector; `abstract` and the rest stay untouched.
     """
-    if len(ids) != len(vectors):
+    if len(pending) != len(vectors):
         raise ValueError(
-            f"id/vector count mismatch: {len(ids)} ids vs {len(vectors)} vectors"
+            f"id/vector count mismatch: {len(pending)} rows vs {len(vectors)} vectors"
         )
     rows: list[dict[str, Any]] = []
-    for paper_id, vector in zip(ids, vectors):
+    for paper, vector in zip(pending, vectors):
+        paper_id = str(paper["id"])
         if len(vector) != dim:
             raise ValueError(
                 f"paper {paper_id}: vector has {len(vector)} dims, expected {dim}"
@@ -86,7 +93,15 @@ def embedding_rows(
                     f"paper {paper_id}: vector contains non-finite value {number}"
                 )
             rounded.append(round(number, VECTOR_DECIMALS))
-        rows.append({"id": paper_id, "embedding": rounded})
+        rows.append(
+            {
+                "id": paper_id,
+                "title": paper["title"],
+                "published_at": paper["published_at"],
+                "url": paper["url"],
+                "embedding": rounded,
+            }
+        )
     return rows
 
 
@@ -99,10 +114,12 @@ def fetch_pending(client: Any, limit: int) -> list[dict[str, Any]]:
     """Fetch up to `limit` papers that still need an embedding.
 
     Oldest papers first so backfills fill the table from the bottom up.
+    `title`, `published_at` and `url` are fetched because the upsert must
+    re-send every NOT NULL column (see `embedding_rows`).
     """
     response = (
         client.table("papers")
-        .select("id, title, abstract")
+        .select("id, title, abstract, published_at, url")
         .is_("embedding", "null")
         .order("published_at", desc=False)
         .limit(limit)
@@ -112,7 +129,7 @@ def fetch_pending(client: Any, limit: int) -> list[dict[str, Any]]:
 
 
 def upsert_embeddings(client: Any, rows: Sequence[dict[str, Any]]) -> None:
-    """Write `{id, embedding}` rows; on conflict only `embedding` is updated."""
+    """Write embedding rows; ON CONFLICT rewrites only the sent columns."""
     client.table("papers").upsert(list(rows), on_conflict="id").execute()
 
 
@@ -200,7 +217,7 @@ def embed_pending(
             for row in pending
         ]
         vectors = embed_texts(model, texts)
-        rows = embedding_rows(current_ids, vectors)
+        rows = embedding_rows(pending, vectors)
         upsert_embeddings(client, rows)
         embedded += len(rows)
         logger.info(
