@@ -1,2 +1,141 @@
-# constellate
-Map the night sky of research: daily arXiv papers, embedded, clustered into topics, and shown on an interactive star-map, with a weekly AI digest.
+# Constellate
+
+> Constellate maps the night sky of research. A daily pipeline pulls new arXiv papers, embeds them, clusters them into topics with UMAP + HDBSCAN, and shows trends on an interactive star-map. An LLM sends a weekly digest matched to your interests.
+
+## The problem
+
+arXiv publishes hundreds of new machine-learning papers every day. You cannot read
+them all, and the daily flood makes it impossible to see which *topics* are heating
+up versus which are one-off noise. Search gives you keywords; it does not give you
+the shape of the field.
+
+## Features
+
+- **Daily ingest** — pulls yesterday's new papers for `cs.LG`, `cs.CL`, `cs.CV`
+  and `cs.AI` from the arXiv API, with rate limiting, retries, pagination and
+  dedupe by arXiv ID. Supports backfilling with `--days-back`.
+- **Embeddings** — every paper's abstract becomes a 384-dim vector stored in
+  Postgres (pgvector).
+- **Constellations** — UMAP reduces the vectors and HDBSCAN clusters them into
+  topics; each cluster is a "constellation" on the map.
+- **Trending topics** — cluster growth over time is scored so genuinely rising
+  topics surface to the top.
+- **Star-map UI** — an interactive Next.js map where each paper is a star and
+  each topic a constellation.
+- **Weekly digest** — an LLM (Gemini or Groq free tier) summarises the week's
+  papers matched to your interests and sends them to you on Telegram.
+
+## Architecture
+
+```
+arXiv API ──▶ pipeline/ingest.py ──▶ Supabase (Postgres + pgvector)
+                                        │
+        ┌───────────────────────────────┼──────────────────────────────┐
+        ▼                               ▼                              ▼
+  embed (Stage 2)                cluster (Stage 3)              trends (Stage 4)
+        │                               │                              │
+        └───────────────────────────────┴──────────────┬───────────────┘
+                                                       ▼
+                                    Next.js star-map (Vercel)  +  weekly LLM digest → Telegram
+```
+
+Everything runs on free tiers: GitHub Actions (schedules), Supabase (database),
+Vercel (hosting), Gemini/Groq free API (LLM). Full details live in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Setup
+
+### 1. Prerequisites
+
+- Python **3.11** (the pipeline targets 3.11)
+- Node.js 20+ (for the web app, Stage 5)
+- A [Supabase](https://supabase.com) account (free tier)
+
+### 2. Clone and install
+
+```bash
+git clone https://github.com/Abhi-109/constellate.git
+cd constellate
+python3.11 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### 3. Create the Supabase project and run the schema
+
+1. Create a new project at [supabase.com](https://supabase.com) (free tier).
+2. Open **SQL Editor** and run the contents of [`supabase/schema.sql`](supabase/schema.sql).
+3. Copy the **Project URL** and **service_role key** from
+   **Project Settings → API**.
+
+### 4. Configure secrets
+
+```bash
+cp .env.example .env
+# then fill in .env — it is git-ignored
+```
+
+`.env.example` lists every variable the project reads. For CI, add the same
+values as GitHub Secrets (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`) under
+**Settings → Secrets and variables → Actions**. Never hardcode keys.
+
+### 5. Run the pipeline
+
+```bash
+# fetch only, no database writes (safe first run)
+python -m pipeline.ingest --dry-run
+
+# insert yesterday's papers
+python -m pipeline.ingest
+
+# backfill the last 30 days
+python -m pipeline.ingest --days-back 30
+```
+
+The run logs counts: `fetched`, `inserted`, `skipped`.
+
+### 6. Tests
+
+```bash
+python -m pytest -q
+```
+
+Tests cover parsing, window filtering and dedupe. They never touch the network
+or the database.
+
+## Project structure
+
+```
+constellate/
+├── AGENTS.md                 # project contract, conventions, stage status
+├── README.md
+├── requirements.txt          # Python 3.11 pipeline dependencies
+├── .env.example              # every env var (no values)
+├── LICENSE                   # MIT
+├── pipeline/                 # Python 3.11 pipeline
+│   ├── ingest.py             # Stage 1: arXiv ingest
+│   └── tests/
+├── web/                      # Next.js frontend (Stage 5)
+├── docs/                     # PRD, architecture, data schema
+├── supabase/schema.sql       # full database schema
+└── .github/workflows/        # daily ingest on GitHub Actions
+```
+
+## Roadmap
+
+| Stage | Name | Status |
+|---|---|---|
+| 0 | Setup and docs | ✅ |
+| 1 | Ingest | ✅ |
+| 2 | Embed | ⬜ |
+| 3 | Cluster (UMAP + HDBSCAN) | ⬜ |
+| 4 | Trends | ⬜ |
+| 5 | Map UI | ⬜ |
+| 6 | Digest + Telegram | ⬜ |
+| 7 | Polish and deploy | ⬜ |
+
+See [`AGENTS.md`](AGENTS.md) for the current status and conventions.
+
+## License
+
+[MIT](LICENSE)

@@ -81,7 +81,7 @@ constellate/
 
 | Stage | Name | Scope | Status |
 |---|---|---|---|
-| 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | 🔄 in progress |
+| 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | ✅ complete |
 | 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ⬜ not started |
 | 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ⬜ not started |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ⬜ not started |
@@ -94,8 +94,18 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 0 — in progress. Stage 1 — not started.**
+**Stage 0 — complete. Stage 1 — not started.**
 
-In progress: Stage 0 (setup and docs). Nothing is runnable yet.
+Done:
 
-**Next:** finish Stage 0, then wait for the user's go-ahead for Stage 1.
+- **Stage 0 — Setup and docs**
+  - Folder structure: `/pipeline`, `/web`, `/docs`, `/supabase`, `/.github/workflows`
+  - `README.md` (problem, features, architecture, setup), `docs/PRD.md`,
+    `docs/ARCHITECTURE.md` (Mermaid data flow), `docs/DATA_SCHEMA.md`
+  - `supabase/schema.sql` — `papers` (id, title, abstract, authors, categories,
+    published_at, url, embedding `vector(384)`), `topics`, `user_interests`,
+    HNSW index, RLS enabled on all tables
+  - `.gitignore`, `.env.example`, `requirements.txt`, `LICENSE` (MIT)
+  - `web/.gitkeep` placeholder for the Stage 5 Next.js app
+
+**Next:** Stage 1 (Ingest) — start when the user says so.

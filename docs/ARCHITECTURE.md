@@ -1,0 +1,86 @@
+# Constellate — Architecture
+
+## Data flow
+
+```mermaid
+flowchart TD
+    subgraph sched["GitHub Actions (free tier)"]
+        ING["ingest.py<br/>daily 04:20 UTC<br/>Stage 1"]
+        EMB["embed.py<br/>Stage 2"]
+        CLU["cluster.py<br/>Stage 3"]
+        TRD["trends.py<br/>Stage 4"]
+        DIG["digest.py<br/>weekly cron<br/>Stage 6"]
+    end
+
+    ARXIV[("arXiv Atom API<br/>cs.LG · cs.CL · cs.CV · cs.AI")]
+    SB[("Supabase<br/>Postgres + pgvector")]
+    WEB["Constellate star-map<br/>Next.js on Vercel<br/>Stage 5"]
+    LLM["Gemini / Groq<br/>free API"]
+    TG["Telegram<br/>digest channel"]
+
+    ARXIV -->|"HTTP, 3 s delay, retries, pagination"| ING
+    ING -->|"upsert by arXiv id"| SB
+    SB -->|"papers with null embedding"| EMB
+    EMB -->|"vector(384)"| SB
+    SB -->|"recent embedded papers"| CLU
+    CLU -->|"topic_id + topics"| SB
+    SB -->|"counts over time"| TRD
+    TRD -->|"trend_score"| SB
+    SB -->|"read-only REST"| WEB
+    SB -->|"this week's papers matching interests"| DIG
+    DIG -->|"prompt"| LLM
+    LLM -->|"digest markdown"| TG
+```
+
+Stage 0 (this document, schema, config) feeds everything; stages 2–7 are not
+built yet — see the status table in `AGENTS.md`.
+
+## Components
+
+| Component | Runs | Trigger | Writes |
+|---|---|---|---|
+| `pipeline/ingest.py` | GitHub Actions / local | daily cron, manual | `papers` |
+| `pipeline/embed.py` (Stage 2) | GitHub Actions / local | after ingest | `papers.embedding` |
+| `pipeline/cluster.py` (Stage 3) | GitHub Actions / local | after embed | `topics`, `papers.topic_id` |
+| `pipeline/trends.py` (Stage 4) | GitHub Actions / local | after cluster | `topics.trend_score` |
+| `web/` (Stage 5) | Vercel | on push | none (read-only) |
+| `pipeline/digest.py` (Stage 6) | GitHub Actions | weekly cron | none (Telegram out) |
+
+## Tech choices and why
+
+| Choice | Alternatives considered | Why this |
+|---|---|---|
+| **arXiv Atom API** | scraping listings, third-party mirrors | Official, free, no key, supports `sortBy=submittedDate` + `start/max_results` pagination |
+| **`httpx` + `feedparser`** | `requests` + regex, `arxiv` package | `httpx` gives timeouts/retries cleanly; `feedparser` is the robust Atom parser; avoids a niche dependency |
+| **Supabase (Postgres + pgvector)** | Pinecone, Chroma, Weaviate, plain Postgres | Free tier, relational + vector in one place, SQL for trends, REST for the UI, no extra vendor |
+| **`vector(384)` + `all-MiniLM-L6-v2`** | OpenAI/Gemini embeddings, 768-dim models | Free, runs locally, small, 384 dims keep the HNSW index tiny; API embeddings would cost money and add a key |
+| **UMAP + HDBSCAN** | k-means, HDBSCAN on raw vectors, LLM labelling | Density-based: no k to tune, natural noise handling, UMAP makes clustering + visualisation consistent; all local/free |
+| **Python 3.11 pipeline as scripts** | Airflow, Prefect, Dagster | Orchestration is a couple of cron jobs — a workflow engine is a heavy dependency we were told to avoid |
+| **GitHub Actions** | cron on a VPS, paid schedulers | Free for public repos, secrets handling built in, manual `workflow_dispatch` for backfills |
+| **Next.js on Vercel** | SvelteKit, plain HTML, Streamlit | Required by spec; free tier, SSR for fast first paint, easy env var plumbing |
+| **Gemini *or* Groq free API** | OpenAI, local LLM | Free tiers only per constraints; both have generous free quotas; a single adapter keeps the swap cheap |
+| **Telegram Bot API** | email, Slack, Discord | Free, no approval flow, simple `sendMessage`, good mobile UX for a weekly digest |
+| **Dedupe by normalised arXiv ID** | dedupe by title hash | arXiv IDs are stable; version suffixes (`v1`, `v2`) are stripped so revisions don't create duplicate rows |
+
+## Reliability rules
+
+- **Rate limiting:** one arXiv request every 3 s; exponential backoff (5 s, 10 s,
+  20 s) on 429/5xx/timeouts; max 3 attempts.
+- **Pagination:** `max_results=100`, stop when a page contains an entry older
+  than the window (results are sorted descending), stop if a page is short,
+  hard cap of 50 pages per run.
+- **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
+  ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
+  survives).
+- **Failure behaviour:** a failed run exits non-zero so GitHub Actions marks it
+  failed; the next scheduled run retries the same window.
+- **No secrets in code:** everything comes from env vars / GitHub Secrets.
+
+## Security
+
+- The service role key is server-side only (pipeline + Actions). It is never
+  sent to the browser.
+- RLS is enabled on every table; the service role bypasses it. The star-map
+  (Stage 5) will use the anon key with a read-only policy, or server-side
+  fetching — decided in Stage 5.
+- `.env` is git-ignored; `.env.example` contains names only.
