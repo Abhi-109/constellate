@@ -82,7 +82,7 @@ constellate/
 | Stage | Name | Scope | Status |
 |---|---|---|---|
 | 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | ✅ complete |
-| 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ⬜ not started |
+| 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ✅ complete |
 | 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ⬜ not started |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ⬜ not started |
 | 4 | Trends | Score constellations over time, trending topics | ⬜ not started |
@@ -94,7 +94,7 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 0 — complete. Stage 1 — not started.**
+**Stage 1 — complete. Stage 2 — not started (waiting for the user's go-ahead).**
 
 Done:
 
@@ -107,5 +107,29 @@ Done:
     HNSW index, RLS enabled on all tables
   - `.gitignore`, `.env.example`, `requirements.txt`, `LICENSE` (MIT)
   - `web/.gitkeep` placeholder for the Stage 5 Next.js app
+- **Stage 1 — Ingest**
+  - `pipeline/ingest.py`: fetches papers submitted in the UTC day window from the
+    arXiv API for `cs.LG, cs.CL, cs.CV, cs.AI`; 3 s delay between requests,
+    exponential-backoff retries (429/5xx/timeouts, 3 attempts), pagination
+    (100/page, stop when the window is passed, 50-page cap), dedupe by arXiv ID
+    (version-insensitive), idempotent upsert into Supabase that never touches
+    `embedding`/`topic_id`
+  - `--days-back N` for backfilling, `--dry-run` to fetch without DB writes,
+    fails fast with a clear message when secrets are missing
+  - `pipeline/tests/` — 22 tests covering ID normalisation, parsing, whitespace
+    collapsing, window boundaries, dedupe and window computation (no network)
+  - `.github/workflows/daily_ingest.yml` — daily cron `20 4 * * *` UTC,
+    manual `workflow_dispatch` with a `days_back` input, runs the test suite
+    first, secrets from GitHub Secrets
+  - Verified locally: `python -m pytest -q` → 22 passed; live dry-run with
+    `--days-back 2` → 591 papers fetched across 6 pages
 
-**Next:** Stage 1 (Ingest) — start when the user says so.
+**Manual steps required from you before Stage 2 can run for real:**
+
+1. Create a Supabase project (free tier) at supabase.com.
+2. Run `supabase/schema.sql` in the Supabase SQL editor.
+3. Add GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
+   (repo → Settings → Secrets and variables → Actions).
+4. Create a local `.env` from `.env.example` with the same two values.
+
+**Next:** Stage 2 (Embed) — blocked on the user's explicit go-ahead.
