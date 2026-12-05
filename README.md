@@ -14,8 +14,8 @@ the shape of the field.
 - **Daily ingest** — pulls yesterday's new papers for `cs.LG`, `cs.CL`, `cs.CV`
   and `cs.AI` from the arXiv API, with rate limiting, retries, pagination and
   dedupe by arXiv ID. Supports backfilling with `--days-back`.
-- **Embeddings** — every paper's abstract becomes a 384-dim vector stored in
-  Postgres (pgvector).
+- **Embeddings** — every paper's title + abstract becomes a 384-dim vector
+  (fastembed, `BAAI/bge-small-en-v1.5`) stored in Postgres (pgvector).
 - **Constellations** — UMAP reduces the vectors and HDBSCAN clusters them into
   topics; each cluster is a "constellation" on the map.
 - **Trending topics** — cluster growth over time is scored so genuinely rising
@@ -90,6 +90,10 @@ python -m pipeline.ingest
 
 # backfill the last 30 days
 python -m pipeline.ingest --days-back 30
+
+# vectorise papers that have no embedding yet (Stage 2)
+python -m pipeline.embed              # up to 500 pending (daily)
+python -m pipeline.embed --backfill   # one-off: everything pending
 ```
 
 The run logs counts: `fetched`, `inserted`, `skipped`.

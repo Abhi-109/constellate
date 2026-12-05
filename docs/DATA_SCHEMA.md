@@ -13,8 +13,8 @@ Database: **Supabase (Postgres 15+) with pgvector**.
 - **Timestamps:** `timestamptz`, UTC. Defaults are `now()`.
 - **Arrays:** `text[]` for authors and categories (PostgREST accepts JSON arrays
   on write).
-- **Embeddings:** `vector(384)` — `all-MiniLM-L6-v2` (Stage 2). NULL until the
-  paper is embedded.
+- **Embeddings:** `vector(384)` — `BAAI/bge-small-en-v1.5` via fastembed
+  (ONNX, no PyTorch) (Stage 2). NULL until the paper is embedded.
 - **All tables have RLS enabled.** The pipeline writes with the service role
   key (bypasses RLS). Public/anon access is added in Stage 5 if needed.
 - Every statement is idempotent (`create ... if not exists`).

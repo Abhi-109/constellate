@@ -53,7 +53,7 @@ built yet — see the status table in `AGENTS.md`.
 | **arXiv Atom API** | scraping listings, third-party mirrors | Official, free, no key, supports `sortBy=submittedDate` + `start/max_results` pagination |
 | **`httpx` + `feedparser`** | `requests` + regex, `arxiv` package | `httpx` gives timeouts/retries cleanly; `feedparser` is the robust Atom parser; avoids a niche dependency |
 | **Supabase (Postgres + pgvector)** | Pinecone, Chroma, Weaviate, plain Postgres | Free tier, relational + vector in one place, SQL for trends, REST for the UI, no extra vendor |
-| **`vector(384)` + `all-MiniLM-L6-v2`** | OpenAI/Gemini embeddings, 768-dim models | Free, runs locally, small, 384 dims keep the HNSW index tiny; API embeddings would cost money and add a key |
+| **`vector(384)` + fastembed `BAAI/bge-small-en-v1.5`** | sentence-transformers/PyTorch, OpenAI/Gemini embeddings, 768-dim models | ONNX runtime only — no PyTorch (~2 GB), fast on CPU, free, runs locally; 384 dims keep the HNSW index small; API embeddings would cost money and add a key |
 | **UMAP + HDBSCAN** | k-means, HDBSCAN on raw vectors, LLM labelling | Density-based: no k to tune, natural noise handling, UMAP makes clustering + visualisation consistent; all local/free |
 | **Python 3.11 pipeline as scripts** | Airflow, Prefect, Dagster | Orchestration is a couple of cron jobs — a workflow engine is a heavy dependency we were told to avoid |
 | **GitHub Actions** | cron on a VPS, paid schedulers | Free for public repos, secrets handling built in, manual `workflow_dispatch` for backfills |
@@ -72,6 +72,9 @@ built yet — see the status table in `AGENTS.md`.
 - **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
   ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
   survives).
+- **Embedding idempotency:** Stage 2 only selects rows where
+  `embedding IS NULL`, so daily runs process exactly the papers ingest just
+  added, and `--backfill` can be re-run safely at any time.
 - **Failure behaviour:** a failed run exits non-zero so GitHub Actions marks it
   failed; the next scheduled run retries the same window.
 - **No secrets in code:** everything comes from env vars / GitHub Secrets.
