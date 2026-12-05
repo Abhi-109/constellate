@@ -20,7 +20,7 @@ interactive star-map. An LLM sends a weekly digest matched to your interests.
 | Pipeline | Python 3.11 | Required by spec; rich ML ecosystem |
 | Ingest | arXiv Atom API via `httpx` + `feedparser` | Official, free, no key needed |
 | Database | Supabase (Postgres + pgvector) | Free tier, vector search built in |
-| Embeddings (Stage 2) | sentence-transformers `all-MiniLM-L6-v2` (384-dim) | Runs locally, free, small |
+| Embeddings (Stage 2) | fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX) | No PyTorch, fast CPU inference, free |
 | Clustering (Stage 3) | UMAP + HDBSCAN | Density-based, no k needed, handles noise |
 | Trends (Stage 4) | SQL + Python scoring | Cheap, fully free |
 | Frontend (Stage 5) | Next.js on Vercel | Free tier, React ecosystem |
@@ -39,6 +39,7 @@ constellate/
 ├── LICENSE                # MIT
 ├── pipeline/              # Python 3.11 pipeline
 │   ├── ingest.py          # Stage 1: fetch + dedupe + upsert arXiv papers
+│   ├── embed.py           # Stage 2: vectorise title+abstract into pgvector
 │   └── tests/             # pytest tests (no network, no DB)
 ├── web/                   # Next.js frontend (Stage 5)
 ├── docs/                  # PRD, architecture, data schema
@@ -83,7 +84,7 @@ constellate/
 |---|---|---|---|
 | 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | ✅ complete |
 | 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ✅ complete |
-| 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ⬜ not started |
+| 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | 🔄 in progress |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ⬜ not started |
 | 4 | Trends | Score constellations over time, trending topics | ⬜ not started |
 | 5 | Map UI | Next.js interactive star-map on Vercel | ⬜ not started |
@@ -94,7 +95,21 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 1 — complete. Stage 2 — not started (waiting for the user's go-ahead).**
+**Stage 2 — in progress. Stage 1 — complete.**
+
+In progress: Stage 2 (Embed) with fastembed + `BAAI/bge-small-en-v1.5`.
+
+Also confirmed since the last update:
+
+- All 6 commits pushed to `origin/main` (commit emails rewritten to the GitHub
+  noreply address after GH007 blocked the push).
+- Real credentials live only in git-ignored `.env`; `.env.example` restored to
+  placeholders (a secret was caught there before it could be pushed).
+- `schema.sql` re-run by the user with the added `GRANT` statements —
+  `service_role` can now read/write all tables.
+- Stage 1 verified end-to-end against the real database:
+  `python -m pipeline.ingest --days-back 2` → exit 0, 591 papers present,
+  re-run reported `inserted=0 skipped=591 already_in_db=591` (idempotent).
 
 Done:
 
@@ -124,12 +139,26 @@ Done:
   - Verified locally: `python -m pytest -q` → 22 passed; live dry-run with
     `--days-back 2` → 591 papers fetched across 6 pages
 
-**Manual steps required from you before Stage 2 can run for real:**
+- **Verified live (Stage 1):** after the user re-ran `schema.sql` with the new
+  GRANTs, `python -m pipeline.ingest --days-back 2` ran against the real
+  Supabase project → exit 0; 591 papers stored; idempotent re-run reported
+  `inserted=0 skipped=591 (already_in_db=591)`.
+- **Housekeeping:** all commits pushed to `origin/main` (author emails rewritten
+  to the GitHub noreply address after GH007 blocked the push); real credentials
+  moved from `.env.example` into git-ignored `.env` before any push.
 
-1. Create a Supabase project (free tier) at supabase.com.
-2. Run `supabase/schema.sql` in the Supabase SQL editor.
-3. Add GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
-   (repo → Settings → Secrets and variables → Actions).
-4. Create a local `.env` from `.env.example` with the same two values.
+**In progress — Stage 2 (Embed):**
 
-**Next:** Stage 2 (Embed) — blocked on the user's explicit go-ahead.
+- fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX/CPU, no PyTorch)
+- embeds `title + abstract` in batches, only where `embedding IS NULL`
+- `--backfill` one-off mode, `--dry-run`, model cache for CI
+- daily workflow step that runs after ingest; tests
+
+**Outstanding manual step:**
+
+1. GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
+   (repo → Settings → Secrets and variables → Actions) — without them the
+   scheduled Action fails at 04:20 UTC. Everything else (project, schema,
+   GRANTs, local `.env`) is done.
+
+**Next:** finish Stage 2, then wait for the user's go-ahead before Stage 3.
