@@ -7,11 +7,13 @@ feedparser>=6.0      # arXiv Atom feed parsing
 supabase>=2.6        # Supabase Python client (PostgREST)
 python-dotenv>=1.0   # load .env locally (secrets still come from the environment)
 
+# --- Stage 2: embed --------------------------------------------------------
+fastembed>=0.4       # ONNX embeddings (BAAI/bge-small-en-v1.5), no PyTorch
+
 # --- Tests -----------------------------------------------------------------
 pytest>=8.0
 
-# --- Stages 2+ (added when those stages start; ask before adding more) -----
-# sentence-transformers>=3.0   # Stage 2: local 384-dim embeddings
+# --- Stages 3+ (added when those stages start; ask before adding more) -----
 # umap-learn>=0.5              # Stage 3: dimensionality reduction
 # hdbscan>=0.8                 # Stage 3: density clustering
 # numpy>=1.26                  # Stage 3: cluster maths
