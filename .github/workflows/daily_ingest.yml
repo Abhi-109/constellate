@@ -1,0 +1,49 @@
+name: Daily arXiv ingest
+
+on:
+  schedule:
+    # 04:20 UTC daily — after arXiv's overnight announcement (≈04:00 UTC).
+    # GitHub may delay scheduled runs slightly when the platform is busy.
+    - cron: "20 4 * * *"
+  workflow_dispatch:
+    inputs:
+      days_back:
+        description: "How many days back to fetch (1 = yesterday)"
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: constellate-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Ingest papers
+        run: >
+          python -m pipeline.ingest
+          --days-back "${{ github.event.inputs.days_back || '1' }}"
