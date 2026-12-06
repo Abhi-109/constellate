@@ -66,6 +66,16 @@ create index if not exists papers_categories_idx on papers using gin (categories
 create index if not exists papers_created_at_idx on papers (created_at desc);
 
 -- ----------------------------------------------------------------------------
+-- Stage 3 migration — star-map coordinates (UMAP 2-dim output).
+-- add column if not exists makes this safe to re-run on an existing database.
+-- NOTE: grants are table-level (see below), so new columns are automatically
+-- covered by `grant ... on all tables in schema public to service_role` — no
+-- re-run of the grants is required for these columns.
+-- ----------------------------------------------------------------------------
+alter table papers add column if not exists map_x double precision;
+alter table papers add column if not exists map_y double precision;
+
+-- ----------------------------------------------------------------------------
 -- user_interests — what a user wants in the weekly digest (Stage 6).
 -- One row per user in v1.
 -- ----------------------------------------------------------------------------
