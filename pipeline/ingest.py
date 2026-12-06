@@ -7,7 +7,12 @@ insensitive) and upserts them into the Supabase `papers` table.
 Usage:
     python -m pipeline.ingest                  # yesterday's papers (UTC)
     python -m pipeline.ingest --days-back 30   # backfill the last 30 days
+    python -m pipeline.ingest --max-pages 200  # override the page cap
     python -m pipeline.ingest --dry-run        # fetch + report, no DB writes
+
+The page cap defaults to 50 for a daily run and is raised automatically to
+400 for multi-day backfills (unless --max-pages is given); hitting the cap
+before the window start logs a truncation warning.
 
 Secrets (never hardcode): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
 """
@@ -40,7 +45,8 @@ REQUEST_DELAY_SECONDS = 3.0
 PAGE_SIZE = 100                      # max_results per request
 MAX_RETRIES = 3
 RETRY_BASE_DELAY_SECONDS = 5.0       # 5s, 10s, 20s exponential backoff
-MAX_PAGES = 50                       # safety cap: 5000 papers per run
+MAX_PAGES = 50                       # default cap: 5000 papers per daily run
+BACKFILL_MAX_PAGES = 400             # auto-raised cap for multi-day backfills
 INSERT_CHUNK_SIZE = 500
 HTTP_TIMEOUT_SECONDS = 30.0
 RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504)
@@ -210,6 +216,19 @@ def compute_window(
     return start, end
 
 
+def resolve_max_pages(days_back: int, max_pages: int | None = None) -> int:
+    """Pick the page cap for this run.
+
+    An explicit `--max-pages` always wins. Otherwise a multi-day backfill
+    raises the cap automatically: at ~440 papers/day across the four cs.*
+    categories and 100 papers per page, a 28-day window needs ~124 pages and
+    would silently truncate at the daily cap of 50.
+    """
+    if max_pages is not None:
+        return max_pages
+    return BACKFILL_MAX_PAGES if days_back > 1 else MAX_PAGES
+
+
 # ---------------------------------------------------------------------------
 # I/O: arXiv HTTP
 # ---------------------------------------------------------------------------
@@ -267,11 +286,17 @@ def fetch_papers_in_window(
     *,
     client: httpx.Client | None = None,
     delay: float = REQUEST_DELAY_SECONDS,
+    max_pages: int = MAX_PAGES,
 ) -> list[Paper]:
     """Fetch all papers submitted in [window_start, window_end).
 
     Results arrive sorted by submission date descending, so paging stops as
     soon as a page contains an entry older than the window.
+
+    `max_pages` caps how many pages are fetched (a safety net against an
+    unbounded loop). If the cap is hit before the window start is reached the
+    result is truncated, which is logged as a warning — a backfill should
+    raise the cap (see `resolve_max_pages`).
     """
     query = build_search_query(categories)
     owns_client = client is None
@@ -282,10 +307,11 @@ def fetch_papers_in_window(
         )
 
     collected: list[Paper] = []
+    cap_hit = False
     try:
         start = 0
         pages = 0
-        while pages < MAX_PAGES:
+        while pages < max_pages:
             raw_xml = fetch_page(client, query, start)
             entries = parse_feed(raw_xml)
             if not entries:
@@ -303,9 +329,25 @@ def fetch_papers_in_window(
             start += PAGE_SIZE
             if delay:
                 time.sleep(delay)
+        else:
+            # Loop ended by exhausting the cap, not by reaching the window:
+            # everything older than this point is missing from `collected`.
+            cap_hit = True
     finally:
         if owns_client:
             client.close()
+
+    if cap_hit:
+        logger.warning(
+            "hit the %d-page cap after fetching %d papers WITHOUT reaching "
+            "the window start %s — this window is truncated (older papers "
+            "are missing). Re-run with a higher --max-pages (backfills "
+            "auto-raise it to %d), or narrow --days-back.",
+            max_pages,
+            len(collected),
+            window_start.isoformat(),
+            BACKFILL_MAX_PAGES,
+        )
 
     in_window = filter_by_window(collected, window_start, window_end)
     logger.info(
@@ -384,6 +426,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="how many UTC days back to fetch, starting today (default: 1 = yesterday)",
     )
     parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "max arXiv API pages to fetch (100 papers each; default: "
+            f"{MAX_PAGES} for a daily run, {BACKFILL_MAX_PAGES} when "
+            "--days-back > 1). A warning is logged if the cap truncates the window."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="fetch and report counts without writing to Supabase",
@@ -405,12 +458,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if args.days_back < 1:
+        logger.error("--days-back must be >= 1")
+        return 1
+    if args.max_pages is not None and args.max_pages < 1:
+        logger.error("--max-pages must be >= 1")
+        return 1
+
     window_start, window_end = compute_window(args.days_back)
+    max_pages = resolve_max_pages(args.days_back, args.max_pages)
     logger.info(
-        "Constellate ingest | window [%s, %s) | categories=%s | dry_run=%s",
+        "Constellate ingest | window [%s, %s) | categories=%s | max_pages=%d | dry_run=%s",
         window_start.isoformat(),
         window_end.isoformat(),
         ",".join(DEFAULT_CATEGORIES),
+        max_pages,
         args.dry_run,
     )
 
@@ -423,7 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.error("%s", exc)
             return 1
 
-    papers = fetch_papers_in_window(window_start, window_end)
+    papers = fetch_papers_in_window(window_start, window_end, max_pages=max_pages)
     unique, duplicate_count = dedupe(papers)
 
     if client is None:
