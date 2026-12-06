@@ -79,6 +79,12 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
   the chunk start.
 - **Checkpointed writes:** each chunk is upserted as soon as it is fetched, so
   a mid-run failure loses at most one day instead of the whole window.
+- **Empty vs broken responses:** a well-formed Atom feed with zero entries
+  (`totalResults` 0) is a successful empty day — logged as "no papers for this
+  day" and continued. A body that is not a usable feed (an HTML error page
+  served with HTTP 200, a truncated body, or arXiv's single-entry error feed)
+  is logged with its HTTP status, content-type and the first 300 characters of
+  the body, then retried on the same backoff schedule as a transient error.
 - **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
   ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
   survives).

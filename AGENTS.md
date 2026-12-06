@@ -123,6 +123,13 @@ Done:
   - A chunk that still fails is logged and skipped so the remaining days run;
     the process then exits non-zero listing the failed days, and a re-run with
     `--since`/`--until` repairs exactly those
+  - **Empty vs broken responses:** a well-formed Atom feed with zero entries
+    (`totalResults` 0) is a successful empty day — logged `no papers for this
+    day (YYYY-MM-DD)`, never a failure; a body that is not a usable feed
+    (HTML error page served with HTTP 200, truncated body, or arXiv's
+    single-entry error feed) raises `FeedParseError` carrying the HTTP status,
+    content-type and `body[:300]`, is logged and retried on the same backoff
+    schedule as a transient error (`fetch_page` parses inside its retry loop)
   - Per-chunk `--max-pages` cap (default 50, auto-raised to 400 when the range
     spans more than one day) with a truncation warning, version-insensitive
     dedupe by arXiv ID, idempotent upsert that never touches
@@ -189,7 +196,7 @@ Done:
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 111 passing (60 ingest + 21 embed + 30 cluster), no network/DB
+**Test suite:** 118 passing (67 ingest + 21 embed + 30 cluster), no network/DB
 in tests.
 
 **Outstanding manual steps:**

@@ -121,7 +121,9 @@ Ingest/embed log counts (`fetched`, `inserted`, `skipped`, `pending`). Ingest
 fetches one day at a time and saves each day before starting the next, so a
 failure costs at most one day; failed days are listed at the end and the run
 exits non-zero — re-run with `--since <day> --until <day>` to repair just
-those. Clustering
+those. A day arXiv answers with an empty feed is logged as "no papers for this
+day" and is not a failure; an unparseable response is logged with its HTTP
+status, content-type and body prefix, then retried. Clustering
 prints the number of clusters, sizes, noise % and each cluster's keywords, and
 saves a scatter preview to [`docs/assets/cluster_preview.png`](docs/assets/cluster_preview.png).
 
