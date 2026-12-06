@@ -10,11 +10,15 @@ python-dotenv>=1.0   # load .env locally (secrets still come from the environmen
 # --- Stage 2: embed --------------------------------------------------------
 fastembed>=0.4       # ONNX embeddings (BAAI/bge-small-en-v1.5), no PyTorch
 
+# --- Stage 3: cluster ------------------------------------------------------
+umap-learn>=0.5      # dimensionality reduction (10-dim for clustering, 2-dim for map)
+hdbscan>=0.8         # density clustering; label -1 = noise (unclustered)
+scikit-learn>=1.4    # TF-IDF/c-TF-IDF keyword labelling, metrics
+matplotlib>=3.8      # cluster preview scatter plot (docs/assets/cluster_preview.png)
+numpy>=1.26          # vector maths (pulled in by umap/hdbscan anyway)
+
 # --- Tests -----------------------------------------------------------------
 pytest>=8.0
 
-# --- Stages 3+ (added when those stages start; ask before adding more) -----
-# umap-learn>=0.5              # Stage 3: dimensionality reduction
-# hdbscan>=0.8                 # Stage 3: density clustering
-# numpy>=1.26                  # Stage 3: cluster maths
+# --- Stages 4+ (added when those stages start; ask before adding more) -----
 # google-genai>=1.0  |  groq>=0.11   # Stage 6: weekly digest LLM
