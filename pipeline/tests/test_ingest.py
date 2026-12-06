@@ -25,6 +25,7 @@ import pipeline.ingest as ingest_module
 from pipeline.ingest import (
     ARXIV_API_URL,
     BACKFILL_MAX_PAGES,
+    FeedParseError,
     IngestStats,
     MAX_ATTEMPTS,
     MAX_PAGES,
@@ -137,8 +138,63 @@ def test_to_row_matches_schema_columns(papers) -> None:
 
 
 def test_parse_feed_rejects_garbage() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(FeedParseError, match="not a recognisable feed"):
         parse_feed("this is not xml at all")
+
+
+def test_parse_feed_accepts_an_empty_atom_feed() -> None:
+    """A well-formed feed with zero entries is an empty day, not a failure."""
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom" '
+        'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">\n'
+        "  <title>ArXiv Query: submittedDate</title>\n"
+        "  <id>http://arxiv.org/</id>\n"
+        "  <updated>2026-12-06T00:00:00-05:00</updated>\n"
+        "  <opensearch:totalResults>0</opensearch:totalResults>\n"
+        "  <opensearch:itemsPerPage>100</opensearch:itemsPerPage>\n"
+        "  <opensearch:startIndex>0</opensearch:startIndex>\n"
+        "</feed>\n"
+    )
+    assert parse_feed(body, status_code=200, content_type="application/atom+xml") == []
+
+
+def test_parse_feed_rejects_an_arxiv_error_entry_feed() -> None:
+    """arXiv reports query errors as a feed holding a single error entry."""
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom" '
+        'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">\n'
+        "  <title>ArXiv Query: search_query=bad</title>\n"
+        "  <id>http://arxiv.org/api/kvuntZ8c9a4Eq5CF7KY03nMug+Q</id>\n"
+        "  <updated>2026-12-06T00:00:00-05:00</updated>\n"
+        "  <entry>\n"
+        '    <id xmlns="http://www.w3.org/2005/Atom">'
+        "http://arxiv.org/api/errors#incorrect_id_format_for_1234.12345</id>\n"
+        '    <title xmlns="http://www.w3.org/2005/Atom">Error</title>\n'
+        "    <summary>Error: Bad id format</summary>\n"
+        "  </entry>\n"
+        "</feed>\n"
+    )
+    with pytest.raises(FeedParseError, match="error feed: Error: Bad id format"):
+        parse_feed(body, status_code=200, content_type="application/atom+xml")
+
+
+def test_parse_feed_rejects_an_html_error_body_with_diagnostics() -> None:
+    """HTTP 200 + HTML body: log status, content-type and a body prefix."""
+    body = (
+        "<!DOCTYPE html>\n<html><head><title>503 Service Unavailable</title>"
+        "</head><body><h1>Service Unavailable</h1></body></html>"
+    )
+    with pytest.raises(FeedParseError) as excinfo:
+        parse_feed(body, status_code=200, content_type="text/html")
+
+    message = str(excinfo.value)
+    assert "HTTP 200" in message
+    assert "content-type text/html" in message
+    assert "body[:300]=" in message
+    assert "Service Unavailable" in message
+    assert len(message.split("body[:300]=")[1]) <= 302  # repr of 300 chars
 
 
 # ---------------------------------------------------------------------------
@@ -270,14 +326,14 @@ def _full_page(first_index: int) -> str:
 def _replay_pages(pages: list[str]):
     """fetch_page replacement that replays `pages` keyed by start offset."""
 
-    def fake(client: object, query: str, start: int) -> str:
+    def fake(client: object, query: str, start: int) -> list[Paper]:
         index = start // PAGE_SIZE
         if index >= len(pages):
             raise AssertionError(
                 f"asked for page {index}, but only {len(pages)} exist — "
                 "the pagination loop did not stop where expected"
             )
-        return pages[index]
+        return parse_feed(pages[index], status_code=200)
 
     return fake
 
@@ -480,9 +536,9 @@ def test_fetch_papers_in_window_queries_the_submitted_date(
     captured: dict[str, str] = {}
     short = _atom_page([("2401.00001", IN_WINDOW_PUBLISHED)])
 
-    def fake(client: object, query: str, start: int) -> str:
+    def fake(client: object, query: str, start: int) -> list[Paper]:
         captured["query"] = query
-        return short
+        return parse_feed(short, status_code=200)
 
     monkeypatch.setattr(ingest_module, "fetch_page", fake)
     fetch_papers_in_window(WINDOW_START, WINDOW_END, delay=0, max_pages=5)
@@ -590,18 +646,23 @@ def test_parse_retry_after_accepts_an_http_date() -> None:
     assert 60 <= parsed <= 95
 
 
+def _ok_page() -> str:
+    """A valid Atom body fetch_page should accept (one in-window paper)."""
+    return _atom_page([("2401.00001", IN_WINDOW_PUBLISHED)])
+
+
 def test_fetch_page_429_honours_retry_after_then_succeeds(monkeypatch) -> None:
     sleeps = _record_sleeps(monkeypatch)
     client = _FakeArxivClient(
         [
             _FakeResponse(429, headers={"Retry-After": "17"}),
-            _FakeResponse(200, "<feed/>"),
+            _FakeResponse(200, _ok_page()),
         ]
     )
 
-    body = fetch_page(client, "cat:cs.LG", 0)
+    papers = fetch_page(client, "cat:cs.LG", 0)
 
-    assert body == "<feed/>"
+    assert [paper.id for paper in papers] == ["2401.00001"]
     assert client.calls == 2
     assert sleeps == [17.0]
 
@@ -609,10 +670,10 @@ def test_fetch_page_429_honours_retry_after_then_succeeds(monkeypatch) -> None:
 def test_fetch_page_backs_off_doubling_without_retry_after(monkeypatch) -> None:
     sleeps = _record_sleeps(monkeypatch)
     client = _FakeArxivClient(
-        [_FakeResponse(429), _FakeResponse(503), _FakeResponse(200, "<feed/>")]
+        [_FakeResponse(429), _FakeResponse(503), _FakeResponse(200, _ok_page())]
     )
 
-    assert fetch_page(client, "cat:cs.LG", 0) == "<feed/>"
+    assert [p.id for p in fetch_page(client, "cat:cs.LG", 0)] == ["2401.00001"]
     assert sleeps == [60.0, 120.0]
 
 
@@ -620,10 +681,10 @@ def test_fetch_page_retries_timeouts(monkeypatch) -> None:
     sleeps = _record_sleeps(monkeypatch)
     request = httpx.Request("GET", ARXIV_API_URL)
     client = _FakeArxivClient(
-        [httpx.ReadTimeout("timed out", request=request), _FakeResponse(200, "<feed/>")]
+        [httpx.ReadTimeout("timed out", request=request), _FakeResponse(200, _ok_page())]
     )
 
-    assert fetch_page(client, "cat:cs.LG", 0) == "<feed/>"
+    assert [p.id for p in fetch_page(client, "cat:cs.LG", 0)] == ["2401.00001"]
     assert sleeps == [60.0]
 
 
@@ -648,6 +709,62 @@ def test_fetch_page_fails_fast_on_a_non_retryable_status(monkeypatch) -> None:
 
     assert client.calls == 1
     assert sleeps == []
+
+
+def test_fetch_page_retries_an_html_body_then_succeeds(
+    monkeypatch, caplog
+) -> None:
+    """HTTP 200 with an HTML body is retried like a transient error."""
+    sleeps = _record_sleeps(monkeypatch)
+    html = "<!DOCTYPE html><html><body>503 Service Unavailable</body></html>"
+    client = _FakeArxivClient(
+        [
+            _FakeResponse(200, html, headers={"content-type": "text/html"}),
+            _FakeResponse(200, _ok_page(), headers={"content-type": "application/atom+xml"}),
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="constellate.ingest"):
+        papers = fetch_page(client, "cat:cs.LG", 0)
+
+    assert [p.id for p in papers] == ["2401.00001"]
+    assert client.calls == 2
+    assert sleeps == [60.0]
+
+    warnings = _ingest_warnings(caplog)
+    assert len(warnings) == 1
+    # Status, content-type and a body prefix land in the log for diagnosis.
+    assert "HTTP 200" in warnings[0]
+    assert "content-type text/html" in warnings[0]
+    assert "Service Unavailable" in warnings[0]
+
+
+def test_fetch_page_gives_up_on_a_persistently_unparseable_body(
+    monkeypatch,
+) -> None:
+    html = "<!DOCTYPE html><html><body>nope</body></html>"
+    client = _FakeArxivClient(
+        [
+            _FakeResponse(200, html, headers={"content-type": "text/html"})
+            for _ in range(MAX_ATTEMPTS)
+        ]
+    )
+    sleeps = _record_sleeps(monkeypatch)
+
+    with pytest.raises(RuntimeError, match=f"after {MAX_ATTEMPTS} attempts"):
+        fetch_page(client, "cat:cs.LG", 0)
+
+    assert client.calls == MAX_ATTEMPTS
+    assert len(sleeps) == MAX_ATTEMPTS - 1
+
+
+def test_fetch_page_returns_nothing_for_an_empty_feed(monkeypatch) -> None:
+    """A valid feed with zero entries is an empty result, not an error."""
+    empty = _atom_page([])
+    client = _FakeArxivClient([_FakeResponse(200, empty)])
+
+    assert fetch_page(client, "cat:cs.LG", 0) == []
+    assert client.calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +899,39 @@ def test_ingest_chunks_continues_after_a_failed_day(monkeypatch, caplog) -> None
         "fetch 2026-12-03",
     ]
     assert any("2026-12-02" in record.getMessage() for record in caplog.records)
+
+
+def test_ingest_chunks_logs_an_empty_day_and_continues(monkeypatch, caplog) -> None:
+    """A day with no papers is a result: logged, not failed, nothing written."""
+    chunks = _chunks([1, 2, 3])
+    db = _FakeSupabase()
+    events: list[str] = []
+    empty_days = {date(2026, 12, 2)}
+
+    def fake_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        events.append(f"fetch {start.date()}")
+        if start.date() in empty_days:
+            return []  # valid feed, zero entries
+        return [_paper_for(start)]
+
+    with caplog.at_level(logging.INFO, logger="constellate.ingest"):
+        stats = ingest_chunks(
+            chunks, client=db, max_pages=50, chunk_pause=0, fetch=fake_fetch
+        )
+
+    assert stats.failed_days == [], "an empty day must not fail the run"
+    assert stats.inserted == 2
+    assert set(db.rows) == {"2401.120101", "2401.120301"}
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "no papers for this day (2026-12-02)" in message for message in messages
+    )
+    # The remaining days still ran and were written.
+    assert events == [
+        "fetch 2026-12-01",
+        "fetch 2026-12-02",
+        "fetch 2026-12-03",
+    ]
 
 
 def test_rerun_after_a_failure_repairs_only_the_missing_day() -> None:

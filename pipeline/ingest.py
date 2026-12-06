@@ -27,6 +27,10 @@ Transients (HTTP 429/500/503, timeouts) are retried up to 6 attempts,
 honouring `Retry-After` when arXiv sends it, otherwise backing off 60 s and
 doubling to a 5-minute ceiling. A 5 s pause separates day chunks.
 
+A well-formed feed with zero results is a successful empty day (logged, not
+failed); a body that is not a usable feed is logged with its HTTP status,
+content-type and first 300 characters, then retried like a transient error.
+
 Secrets (never hardcode): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
 """
 
@@ -70,6 +74,15 @@ HTTP_TIMEOUT_SECONDS = 60.0
 RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504)
 
 VERSION_SUFFIX_RE = re.compile(r"v\d+$")
+
+
+class FeedParseError(RuntimeError):
+    """arXiv answered with a body that is not a usable Atom feed.
+
+    Treated like any other transient failure (logged and retried); the message
+    always carries the HTTP status, content-type and the first 300 characters
+    of the body so a bad response can be diagnosed from the run log alone.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -198,18 +211,82 @@ def parse_entry(entry: Any) -> Paper | None:
     )
 
 
-def parse_feed(raw_xml: str) -> list[Paper]:
-    """Parse an arXiv Atom response body into papers."""
-    feed = feedparser.parse(raw_xml)
-    if not feed.entries:
-        detail = getattr(feed, "bozo_exception", "unknown parse error")
-        raise ValueError(f"Could not parse arXiv response: {detail}")
-    papers: list[Paper] = []
+def describe_response(
+    body: str, status_code: int | None = None, content_type: str | None = None
+) -> str:
+    """HTTP status, content-type and the first 300 characters of `body`.
+
+    Always part of a parse-failure message: an arXiv run log has to be enough
+    to tell an HTML error page from an empty feed without a second request.
+    """
+    parts: list[str] = []
+    if status_code is not None:
+        parts.append(f"HTTP {status_code}")
+    if content_type:
+        parts.append(f"content-type {content_type}")
+    parts.append(f"body[:300]={body[:300]!r}")
+    return ", ".join(parts)
+
+
+def arxiv_error_message(feed: Any) -> str | None:
+    """The message of arXiv's single-entry error feed, or None if not one.
+
+    arXiv documents errors as a normal Atom feed holding exactly one entry
+    whose id is `http://arxiv.org/api/errors#<code>` and whose `<summary>`
+    holds the human-readable explanation.
+    """
     for entry in feed.entries:
-        paper = parse_entry(entry)
-        if paper is not None:
-            papers.append(paper)
-    return papers
+        entry_id = str(entry.get("id", ""))
+        title = str(entry.get("title", "")).strip().lower()
+        if "arxiv.org/api/errors" in entry_id or (
+            title == "error" and not entry.get("published_parsed")
+        ):
+            return (
+                collapse_whitespace(str(entry.get("summary", "")))
+                or "arXiv reported an error"
+            )
+    return None
+
+
+def parse_feed(
+    raw_xml: str,
+    *,
+    status_code: int | None = None,
+    content_type: str | None = None,
+) -> list[Paper]:
+    """Parse an arXiv Atom response body into papers.
+
+    A well-formed feed with zero entries (arXiv reports `totalResults` 0) is a
+    valid empty result, not a parse failure. Everything else that is not a
+    usable feed — an HTML error page served with HTTP 200, a truncated body,
+    or arXiv's error-entry feed — raises `FeedParseError` with the status,
+    content-type and body prefix attached, so the caller can log it and retry.
+    """
+    feed = feedparser.parse(raw_xml)
+    detail = describe_response(raw_xml, status_code, content_type)
+
+    if feed.entries:
+        error = arxiv_error_message(feed)
+        if error is not None:
+            raise FeedParseError(f"arXiv returned an error feed: {error} ({detail})")
+        papers = [
+            paper
+            for entry in feed.entries
+            if (paper := parse_entry(entry)) is not None
+        ]
+        if papers:
+            return papers
+        first = feed.entries[0]
+        raise FeedParseError(
+            f"feed held {len(feed.entries)} entries but none were usable papers "
+            f"(first entry title={first.get('title', '')!r}, "
+            f"summary={str(first.get('summary', ''))[:200]!r}) ({detail})"
+        )
+
+    if feed.version:
+        # Recognised Atom/RSS feed with no entries: arXiv found nothing here.
+        return []
+    raise FeedParseError(f"response is not a recognisable feed ({detail})")
 
 
 def filter_by_window(
@@ -390,13 +467,14 @@ def retry_delay(attempt: int, retry_after: str | None = None) -> float:
 
 def fetch_page(
     client: httpx.Client, query: str, start: int, page_size: int = PAGE_SIZE
-) -> str:
-    """GET one page of results, retrying transient failures with backoff.
+) -> list[Paper]:
+    """GET one page of results, parse it, and retry transient failures.
 
-    HTTP 429 (honouring `Retry-After` when present), 500/502/503/504 and
-    transport timeouts are retried up to MAX_ATTEMPTS: the delay is whatever
-    arXiv asks for on a 429, otherwise RETRY_BASE_DELAY_SECONDS doubling per
-    attempt up to RETRY_MAX_DELAY_SECONDS. Any other status fails at once.
+    Each attempt is one request plus one parse. Retried up to MAX_ATTEMPTS:
+    HTTP 429 (honouring `Retry-After` when present), 500/502/503/504,
+    transport timeouts, and HTTP 200 responses whose body is not a usable
+    Atom feed (logged with status, content-type and body[:300]). Any other
+    status fails immediately.
     """
     params = {
         "search_query": query,
@@ -416,14 +494,24 @@ def fetch_page(
             last_error = exc
         else:
             if response.status_code == 200:
-                return response.text
-            last_error = httpx.HTTPStatusError(
-                f"HTTP {response.status_code} from arXiv",
-                request=response.request,
-                response=response,
-            )
-            if response.status_code not in RETRYABLE_STATUS_CODES:
-                response.raise_for_status()
+                try:
+                    return parse_feed(
+                        response.text,
+                        status_code=response.status_code,
+                        content_type=response.headers.get("content-type", ""),
+                    )
+                except FeedParseError as exc:
+                    # Not a feed (HTML error page, error-entry feed, ...):
+                    # keep it as this attempt's error and back off below.
+                    last_error = exc
+            else:
+                last_error = httpx.HTTPStatusError(
+                    f"HTTP {response.status_code} from arXiv",
+                    request=response.request,
+                    response=response,
+                )
+                if response.status_code not in RETRYABLE_STATUS_CODES:
+                    response.raise_for_status()
         if attempt >= MAX_ATTEMPTS:
             break
         retry_after = (
@@ -456,7 +544,9 @@ def fetch_papers_in_window(
 
     The range is expressed as a `submittedDate` query (see `build_day_query`),
     and results arrive sorted by submission date descending, so paging stops
-    as soon as a page contains an entry older than the window.
+    as soon as a page contains an entry older than the window. A page holding
+    a well-formed feed with zero entries ends the loop: an empty chunk is a
+    result, not a failure (see `parse_feed`).
 
     `max_pages` caps how many pages are fetched for this window (a safety net
     against an unbounded loop). If the cap is hit before the window start is
@@ -478,19 +568,23 @@ def fetch_papers_in_window(
         start = 0
         pages = 0
         while pages < max_pages:
-            raw_xml = fetch_page(client, query, start)
-            entries = parse_feed(raw_xml)
-            if not entries:
+            # fetch_page parses as it goes and retries unusable bodies, so an
+            # empty list here means arXiv genuinely has nothing in this chunk.
+            page_papers = fetch_page(client, query, start)
+            if not page_papers:
                 break
-            collected.extend(entries)
+            collected.extend(page_papers)
             pages += 1
             logger.info(
-                "fetched page %d (start=%d, entries=%d)", pages, start, len(entries)
+                "fetched page %d (start=%d, entries=%d)",
+                pages,
+                start,
+                len(page_papers),
             )
             # Sorted descending: stop once we pass the window.
-            if any(paper.published_at < window_start for paper in entries):
+            if any(paper.published_at < window_start for paper in page_papers):
                 break
-            if len(entries) < PAGE_SIZE:
+            if len(page_papers) < PAGE_SIZE:
                 break
             start += PAGE_SIZE
             if delay:
@@ -635,6 +729,12 @@ def ingest_chunks(
             except Exception as exc:  # noqa: BLE001 — one bad day must not kill the run
                 logger.error("day %s failed to fetch: %s", day, exc)
                 stats.failed_days.append(day)
+                continue
+
+            if not papers:
+                # arXiv answered with a valid feed and no results — an empty
+                # day is a result, not a failure.
+                logger.info("no papers for this day (%s)", day)
                 continue
 
             unique, duplicate_count = dedupe(papers)
