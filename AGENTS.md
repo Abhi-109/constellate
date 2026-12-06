@@ -134,6 +134,10 @@ Done:
     (blank = auto), `backfill`; `timeout-minutes: 180`
   - Verified live against the real DB: exit 0, 591 papers, idempotent re-run
     reported `inserted=0 skipped=591 (already_in_db=591)`
+  - **Verified live after the day-chunk rework:** a 1-day dry-run fetched 812
+    papers while recovering from a real arXiv 429 (60 s backoff) and a 503
+    (`Retry-After: 0` honoured); a 2-day real run walked 2 chunks with the 5 s
+    pause, checked 1554 papers against the DB and exited 0
 - **Stage 2 — Embed** (`pipeline/embed.py`)
   - fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX/CPU, **no PyTorch** —
     chosen by the user over sentence-transformers)
