@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Constellate — map the night sky of research">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#05070f"/>
+      <stop offset=".55" stop-color="#0a1022"/>
+      <stop offset="1" stop-color="#121a36"/>
+    </linearGradient>
+    <radialGradient id="nebV" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#7c5cff" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#7c5cff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebC" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hor" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity=".20"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tGlow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tGrad" x1="0" y1="205" x2="0" y2="275" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#93b4ff"/>
+    </linearGradient>
+    <linearGradient id="streak" x1="0" y1="0" x2="-150" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="1200" height="420" rx="16"/></clipPath>
+  </defs>
+
+  <style>
+    .tw {
+      animation: twk 4s ease-in-out infinite;
+      animation-delay: var(--dl);
+    }
+    @keyframes twk { 0%, 100% { opacity: .22 } 50% { opacity: 1 } }
+
+    .cline {
+      fill: none; stroke: #8fb4ff; stroke-width: 1.6;
+      stroke-linejoin: round; stroke-linecap: round;
+      stroke-dasharray: var(--len); stroke-dashoffset: var(--len);
+      animation: draw 9s ease-in-out infinite both;
+      animation-delay: var(--dl);
+    }
+    @keyframes draw {
+      0%   { stroke-dashoffset: var(--len); opacity: 0 }
+      4%   { opacity: .9 }
+      30%  { stroke-dashoffset: 0; opacity: .9 }
+      80%  { stroke-dashoffset: 0; opacity: .9 }
+      88%  { stroke-dashoffset: 0; opacity: 0 }
+      100% { stroke-dashoffset: var(--len); opacity: 0 }
+    }
+
+    .cnode { fill: #eaf2ff; }
+
+    .rise {
+      animation: rise 1.1s cubic-bezier(.2, .8, .2, 1) both;
+      animation-delay: var(--dl);
+    }
+    @keyframes rise { from { opacity: 0; transform: translateY(22px) } to { opacity: 1; transform: none } }
+
+    .shoot {
+      opacity: 0;
+      animation: shoot 9s linear infinite;
+      animation-delay: var(--dl);
+    }
+    @keyframes shoot {
+      0%   { transform: translate(-260px, 340px); opacity: 0 }
+      3%   { opacity: .95 }
+      14%  { opacity: .95 }
+      20%  { transform: translate(1340px, -120px); opacity: 0 }
+      100% { transform: translate(1340px, -120px); opacity: 0 }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .tw, .cline, .cnode, .rise, .shoot { animation: none !important; }
+      .cline { stroke-dashoffset: 0 !important; opacity: .85 !important; }
+      .cnode { opacity: 1 !important; transform: none !important; }
+      .rise { opacity: 1 !important; transform: none !important; }
+      .shoot { display: none; }
+    }
+  </style>
+
+  <g clip-path="url(#card)">
+    <rect width="1200" height="420" fill="url(#sky)"/>
+    <ellipse cx="210" cy="70" rx="330" ry="200" fill="url(#nebV)"/>
+    <ellipse cx="1020" cy="150" rx="340" ry="210" fill="url(#nebC)"/>
+    <ellipse cx="600" cy="480" rx="760" ry="150" fill="url(#hor)"/>
+    <ellipse cx="600" cy="240" rx="440" ry="115" fill="url(#tGlow)"/>
+
+    <!-- star field -->
+    <g fill="#dce9ff">
+      <circle class="tw" style="--d:3.1s;--dl:.4s"  cx="48"   cy="40"  r="1.6"/>
+      <circle class="tw" style="--d:4.4s;--dl:1.1s" cx="112"  cy="96"  r="1.2" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.7s;--dl:2.3s" cx="76"   cy="176" r="1.8"/>
+      <circle class="tw" style="--d:5.2s;--dl:.7s"  cx="150"  cy="240" r="1.3" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:3.3s;--dl:1.9s" cx="60"   cy="320" r="1.7"/>
+      <circle class="tw" style="--d:4.8s;--dl:.2s"  cx="132"  cy="384" r="1.2"/>
+      <circle class="tw" style="--d:3.9s;--dl:2.7s" cx="204"  cy="58"  r="2.2" fill="#ffffff"/>
+      <circle class="tw" style="--d:5.6s;--dl:1.4s" cx="248"  cy="132" r="1.4"/>
+      <circle class="tw" style="--d:3.2s;--dl:.9s"  cx="196"  cy="214" r="1.6" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:4.6s;--dl:2.1s" cx="270"  cy="300" r="1.3"/>
+      <circle class="tw" style="--d:3.5s;--dl:1.6s" cx="232"  cy="368" r="1.9" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:5.1s;--dl:.5s"  cx="320"  cy="88"  r="1.5"/>
+      <circle class="tw" style="--d:3.8s;--dl:2.5s" cx="360"  cy="160" r="1.2"/>
+      <circle class="tw" style="--d:4.2s;--dl:1.2s" cx="306"  cy="252" r="1.7" fill="#ffffff"/>
+      <circle class="tw" style="--d:3.4s;--dl:.3s"  cx="388"  cy="330" r="1.4"/>
+      <circle class="tw" style="--d:5.4s;--dl:1.8s" cx="344"  cy="396" r="1.2" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.6s;--dl:2.2s" cx="430"  cy="44"  r="1.8"/>
+      <circle class="tw" style="--d:4.9s;--dl:.8s"  cx="468"  cy="120" r="1.3" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:3.1s;--dl:1.5s" cx="414"  cy="196" r="1.5"/>
+      <circle class="tw" style="--d:5.3s;--dl:2.6s" cx="492"  cy="268" r="1.2"/>
+      <circle class="tw" style="--d:3.9s;--dl:.6s"  cx="446"  cy="352" r="1.7"/>
+      <circle class="tw" style="--d:4.5s;--dl:1.3s" cx="526"  cy="148" r="1.4" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.3s;--dl:2.4s" cx="560"  cy="330" r="1.6"/>
+      <circle class="tw" style="--d:5.0s;--dl:.9s"  cx="508"  cy="392" r="1.2" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:3.7s;--dl:1.7s" cx="612"  cy="60"  r="1.9" fill="#ffffff"/>
+      <circle class="tw" style="--d:4.3s;--dl:.1s"  cx="648"  cy="140" r="1.3"/>
+      <circle class="tw" style="--d:5.5s;--dl:2.0s" cx="596"  cy="300" r="1.5"/>
+      <circle class="tw" style="--d:3.2s;--dl:1.0s" cx="664"  cy="376" r="1.2"/>
+      <circle class="tw" style="--d:4.7s;--dl:2.8s" cx="700"  cy="90"  r="1.6" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.5s;--dl:.4s"  cx="742"  cy="170" r="1.4"/>
+      <circle class="tw" style="--d:5.2s;--dl:1.9s" cx="688"  cy="250" r="1.8" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:3.8s;--dl:.7s"  cx="764"  cy="326" r="1.3"/>
+      <circle class="tw" style="--d:4.1s;--dl:2.3s" cx="716"  cy="404" r="1.2"/>
+      <circle class="tw" style="--d:3.4s;--dl:1.4s" cx="800"  cy="50"  r="2.1" fill="#ffffff"/>
+      <circle class="tw" style="--d:5.6s;--dl:.2s"  cx="842"  cy="124" r="1.4"/>
+      <circle class="tw" style="--d:3.6s;--dl:2.6s" cx="788"  cy="208" r="1.6"/>
+      <circle class="tw" style="--d:4.8s;--dl:1.1s" cx="866"  cy="286" r="1.3" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.1s;--dl:.5s"  cx="820"  cy="362" r="1.7"/>
+      <circle class="tw" style="--d:5.3s;--dl:2.2s" cx="906"  cy="74"  r="1.5"/>
+      <circle class="tw" style="--d:3.9s;--dl:1.6s" cx="950"  cy="152" r="1.2" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:4.4s;--dl:.3s"  cx="894"  cy="232" r="1.8"/>
+      <circle class="tw" style="--d:3.3s;--dl:2.7s" cx="974"  cy="312" r="1.4"/>
+      <circle class="tw" style="--d:5.1s;--dl:1.2s" cx="928"  cy="390" r="1.2" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.7s;--dl:.8s"  cx="1010" cy="44"  r="1.7"/>
+      <circle class="tw" style="--d:4.6s;--dl:2.4s" cx="1054" cy="118" r="1.3"/>
+      <circle class="tw" style="--d:3.2s;--dl:1.8s" cx="998"  cy="198" r="2.0" fill="#ffffff"/>
+      <circle class="tw" style="--d:5.4s;--dl:.6s"  cx="1078" cy="272" r="1.5"/>
+      <circle class="tw" style="--d:3.5s;--dl:2.1s" cx="1030" cy="348" r="1.2" fill="#ffe9c4"/>
+      <circle class="tw" style="--d:4.9s;--dl:1.5s" cx="1120" cy="64"  r="1.6"/>
+      <circle class="tw" style="--d:3.8s;--dl:.9s"  cx="1156" cy="140" r="1.3"/>
+      <circle class="tw" style="--d:5.0s;--dl:2.5s" cx="1104" cy="220" r="1.7" fill="#cfe4ff"/>
+      <circle class="tw" style="--d:3.4s;--dl:1.3s" cx="1170" cy="300" r="1.2"/>
+      <circle class="tw" style="--d:4.2s;--dl:.1s"  cx="1140" cy="384" r="1.5"/>
+    </g>
+
+    <!-- shooting stars -->
+    <g class="shoot" style="--dl:2.2s">
+      <line x1="0" y1="0" x2="-150" y2="70" stroke="url(#streak)" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+    <g class="shoot" style="--dl:6.4s" opacity=".7">
+      <line x1="0" y1="0" x2="-110" y2="50" stroke="url(#streak)" stroke-width="2" stroke-linecap="round"/>
+    </g>
+
+    <!-- constellation: left -->
+    <polyline class="cline" style="--len:380;--dl:.8s"
+      points="90,140 150,96 215,118 272,74 338,104 400,78"/>
+    <g>
+      <circle class="cnode" cx="90" cy="140" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+      </circle>
+      <circle class="cnode" cx="150" cy="96" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0556;.0956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.0556;.0956;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="215" cy="118" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1056;.1456;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.1056;.1456;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="272" cy="74" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1556;.1956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.1556;.1956;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="338" cy="104" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2056;.2456;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.2056;.2456;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="400" cy="78" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2556;.2956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".8s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.2556;.2956;.85;.9;1"/>
+      </circle>
+    </g>
+
+    <!-- constellation: right -->
+    <polyline class="cline" style="--len:440;--dl:1.6s"
+      points="812,86 868,138 922,72 976,142 1044,104 1104,140"/>
+    <g>
+      <circle class="cnode" cx="812" cy="86" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+      </circle>
+      <circle class="cnode" cx="868" cy="138" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0556;.0956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.0556;.0956;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="922" cy="72" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1056;.1456;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.1056;.1456;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="976" cy="142" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1556;.1956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.1556;.1956;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="1044" cy="104" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2056;.2456;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.2056;.2456;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="1104" cy="140" r="3.4" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2556;.2956;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin="1.6s" repeatCount="indefinite" values="0;0;3.4;3.4;0;0" keyTimes="0;.2556;.2956;.85;.9;1"/>
+      </circle>
+    </g>
+
+    <!-- logo mark: constellation "C" -->
+    <polyline class="cline" style="--len:260;--dl:.3s;stroke:#b9d0ff;stroke-width:2"
+      points="640,98 604,84 570,92 550,118 552,150 574,174 606,186 640,182"/>
+    <g>
+      <circle class="cnode" cx="640" cy="98" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;0;0.04;0.85;0.9;1"/>
+      </circle>
+      <circle class="cnode" cx="604" cy="84" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0367;.0767;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.0367;.0767;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="570" cy="92" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0733;.1133;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.0733;.1133;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="550" cy="118" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.11;.15;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.11;.15;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="552" cy="150" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1467;.1867;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.1467;.1867;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="574" cy="174" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1833;.2233;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.1833;.2233;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="606" cy="186" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.22;.26;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.22;.26;.85;.9;1"/>
+      </circle>
+      <circle class="cnode" cx="640" cy="182" r="3.6" opacity="0">
+        <animate attributeName="opacity" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2567;.2967;.85;.9;1"/>
+        <animate attributeName="r" dur="9s" begin=".3s" repeatCount="indefinite" values="0;0;3.6;3.6;0;0" keyTimes="0;.2567;.2967;.85;.9;1"/>
+      </circle>
+    </g>
+
+    <!-- title -->
+    <text class="rise" style="--dl:.55s" x="604" y="262" text-anchor="middle"
+      font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="74" font-weight="700"
+      letter-spacing="7" fill="url(#tGrad)">Constellate</text>
+    <text class="rise" style="--dl:.85s" x="603" y="306" text-anchor="middle"
+      font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="19" font-weight="600"
+      letter-spacing="6.5" fill="#9fb6e8">MAP THE NIGHT SKY OF RESEARCH</text>
+    <text class="rise" style="--dl:1.15s" x="601" y="356" text-anchor="middle"
+      font-family="ui-monospace, Consolas, Menlo, monospace" font-size="14.5"
+      letter-spacing="1.2" fill="#7489bb">arXiv → ingest → pgvector → UMAP + HDBSCAN → star map → Telegram</text>
+
+    <rect x=".5" y=".5" width="1199" height="419" rx="16" fill="none" stroke="#1c2745"/>
+  </g>
+</svg>

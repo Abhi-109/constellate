@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-label="UMAP and HDBSCAN turn one day of papers into three constellations: cs.CL, cs.CV and cs.LG, with grey noise points between them">
+  <defs>
+    <radialGradient id="haloC" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#67e8f9" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#67e8f9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haloV" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#a78bfa" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haloG" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ffd479" stop-opacity=".20"/>
+      <stop offset="1" stop-color="#ffd479" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <style>
+    .tw {
+      animation: twk 4s ease-in-out infinite;
+      animation-delay: var(--dl);
+    }
+    @keyframes twk { 0%, 100% { opacity: .25 } 50% { opacity: 1 } }
+
+    .halo { animation: breathe 6s ease-in-out infinite alternate; }
+    @keyframes breathe { from { opacity: .5 } to { opacity: 1 } }
+
+    .cline {
+      fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round;
+      stroke-dasharray: var(--len); stroke-dashoffset: var(--len);
+      animation: draw 12s ease-in-out infinite both;
+      animation-delay: var(--dl);
+    }
+    @keyframes draw {
+      0%   { stroke-dashoffset: var(--len); opacity: 0 }
+      3%   { opacity: .95 }
+      22%  { stroke-dashoffset: 0; opacity: .95 }
+      78%  { stroke-dashoffset: 0; opacity: .95 }
+      88%  { stroke-dashoffset: 0; opacity: 0 }
+      100% { stroke-dashoffset: var(--len); opacity: 0 }
+    }
+
+    .ttl { font-family: Segoe UI, Helvetica, Arial, sans-serif; font-size: 24px; font-weight: 700; fill: #eaf0ff; }
+    .sub { font-family: Segoe UI, Helvetica, Arial, sans-serif; font-size: 13.5px; fill: #8296c6; }
+    .pill { font-family: Segoe UI, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; }
+    .foot { font-family: Segoe UI, Helvetica, Arial, sans-serif; font-size: 12px; fill: #5f74a8; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .tw, .halo, .cline, .lab { animation: none !important; }
+      .cline { stroke-dashoffset: 0 !important; opacity: .9 !important; }
+      .lab { opacity: 1 !important; transform: none !important; }
+      .halo { opacity: .8; }
+    }
+  </style>
+
+  <rect width="1200" height="460" rx="16" fill="#070b16"/>
+  <ellipse cx="600" cy="240" rx="580" ry="200" fill="#0d1530" opacity=".5"/>
+
+  <!-- header -->
+  <text class="ttl" x="60" y="48">One day of papers → three constellations</text>
+  <text class="sub" x="60" y="76">each dot is a paper · lines link HDBSCAN neighbours · grey dots are noise</text>
+
+  <!-- cluster halos -->
+  <ellipse class="halo" cx="270" cy="230" rx="170" ry="130" fill="url(#haloC)"/>
+  <ellipse class="halo" cx="620" cy="165" rx="150" ry="120" fill="url(#haloV)" style="animation-delay:1.4s"/>
+  <ellipse class="halo" cx="960" cy="250" rx="165" ry="130" fill="url(#haloG)" style="animation-delay:2.6s"/>
+
+  <!-- noise points -->
+  <g fill="#465470">
+    <circle class="tw" style="--d:5.5s;--dl:.3s" cx="120" cy="140" r="2.6"/>
+    <circle class="tw" style="--d:6.2s;--dl:1.2s" cx="445" cy="255" r="2.8"/>
+    <circle class="tw" style="--d:5.8s;--dl:2.1s" cx="470" cy="150" r="2.4"/>
+    <circle class="tw" style="--d:6.6s;--dl:.8s" cx="150" cy="345" r="2.6"/>
+    <circle class="tw" style="--d:5.4s;--dl:1.7s" cx="350" cy="368" r="2.4"/>
+    <circle class="tw" style="--d:6.1s;--dl:2.6s" cx="780" cy="300" r="2.8"/>
+    <circle class="tw" style="--d:5.9s;--dl:.5s" cx="765" cy="190" r="2.4"/>
+    <circle class="tw" style="--d:6.4s;--dl:1.5s" cx="845" cy="145" r="2.6"/>
+    <circle class="tw" style="--d:5.6s;--dl:2.3s" cx="620" cy="330" r="2.4"/>
+    <circle class="tw" style="--d:6.3s;--dl:.9s" cx="1120" cy="230" r="2.6"/>
+    <circle class="tw" style="--d:5.7s;--dl:1.9s" cx="700" cy="345" r="2.4"/>
+  </g>
+
+  <!-- cluster A: cs.CL -->
+  <path class="cline" style="--len:520;--dl:.3s;stroke:#67e8f9"
+    d="M160,258 L205,206 L255,236 L310,188 L352,232 L398,196 M255,236 L300,282 L232,300"/>
+  <g fill="#eaf2ff">
+    <circle class="tw" style="--d:3.4s;--dl:.2s" cx="160" cy="258" r="3.2"/>
+    <circle class="tw" style="--d:4.2s;--dl:1.1s" cx="205" cy="206" r="3.2"/>
+    <circle class="tw" style="--d:3.8s;--dl:2.0s" cx="255" cy="236" r="3.4"/>
+    <circle class="tw" style="--d:4.6s;--dl:.7s" cx="310" cy="188" r="3.2"/>
+    <circle class="tw" style="--d:3.6s;--dl:1.6s" cx="352" cy="232" r="3.2"/>
+    <circle class="tw" style="--d:4.4s;--dl:2.4s" cx="398" cy="196" r="3.2"/>
+    <circle class="tw" style="--d:3.9s;--dl:.4s" cx="300" cy="282" r="3.2"/>
+    <circle class="tw" style="--d:4.8s;--dl:1.3s" cx="232" cy="300" r="3.2"/>
+    <circle class="tw" style="--d:3.5s;--dl:2.2s" cx="150" cy="196" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:4.5s;--dl:.9s" cx="345" cy="272" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:3.7s;--dl:1.8s" cx="412" cy="250" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:4.1s;--dl:2.7s" cx="215" cy="330" r="2.5" fill="#c9d6f5"/>
+  </g>
+  <path transform="translate(255,236) rotate(0)" fill="#67e8f9"
+    d="M0,-10 C1.4,-3 3,-1.4 10,0 C3,1.4 1.4,3 0,10 C-1.4,3 -3,1.4 -10,0 C-3,-1.4 -1.4,-3 0,-10 Z">
+    <animateTransform attributeName="transform" type="rotate" dur="22s" repeatCount="indefinite"
+      values="translate(255,236) rotate(0); translate(255,236) rotate(360)"/>
+  </path>
+  <g class="lab" opacity="0">
+    <animate attributeName="opacity" dur="12s" begin=".3s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.08;.8;.88;1"/>
+    <animateTransform attributeName="transform" type="translate" dur="12s" begin=".3s" repeatCount="indefinite" values="0 8;0 0;0 0;0 -4;0 -4" keyTimes="0;.08;.8;.88;1"/>
+    <rect x="180" y="351" width="180" height="30" rx="15" fill="#0f1730" stroke="#67e8f9" stroke-opacity=".45"/>
+    <text class="pill" x="270" y="371" text-anchor="middle" fill="#67e8f9">cs.CL · 132 papers</text>
+  </g>
+
+  <!-- cluster B: cs.CV -->
+  <path class="cline" style="--len:390;--dl:.9s;stroke:#a78bfa"
+    d="M530,200 L575,146 L630,178 L676,120 L724,158 M630,178 L690,214"/>
+  <g fill="#eaf2ff">
+    <circle class="tw" style="--d:4.0s;--dl:.5s" cx="530" cy="200" r="3.2"/>
+    <circle class="tw" style="--d:3.3s;--dl:1.4s" cx="575" cy="146" r="3.2"/>
+    <circle class="tw" style="--d:4.7s;--dl:2.3s" cx="630" cy="178" r="3.4"/>
+    <circle class="tw" style="--d:3.6s;--dl:.2s" cx="676" cy="120" r="3.2"/>
+    <circle class="tw" style="--d:4.3s;--dl:1.9s" cx="724" cy="158" r="3.2"/>
+    <circle class="tw" style="--d:3.8s;--dl:.8s" cx="690" cy="214" r="3.2"/>
+    <circle class="tw" style="--d:4.9s;--dl:1.6s" cx="556" cy="118" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:3.5s;--dl:2.5s" cx="712" cy="104" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:4.4s;--dl:1.0s" cx="588" cy="234" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:3.9s;--dl:2.1s" cx="750" cy="196" r="2.5" fill="#c9d6f5"/>
+  </g>
+  <path fill="#a78bfa"
+    d="M0,-10 C1.4,-3 3,-1.4 10,0 C3,1.4 1.4,3 0,10 C-1.4,3 -3,1.4 -10,0 C-3,-1.4 -1.4,-3 0,-10 Z">
+    <animateTransform attributeName="transform" type="rotate" dur="26s" repeatCount="indefinite"
+      values="translate(630,178) rotate(0); translate(630,178) rotate(360)"/>
+  </path>
+  <g class="lab" opacity="0">
+    <animate attributeName="opacity" dur="12s" begin=".9s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.08;.8;.88;1"/>
+    <animateTransform attributeName="transform" type="translate" dur="12s" begin=".9s" repeatCount="indefinite" values="0 8;0 0;0 0;0 -4;0 -4" keyTimes="0;.08;.8;.88;1"/>
+    <rect x="535" y="253" width="170" height="30" rx="15" fill="#0f1730" stroke="#a78bfa" stroke-opacity=".45"/>
+    <text class="pill" x="620" y="273" text-anchor="middle" fill="#a78bfa">cs.CV · 98 papers</text>
+  </g>
+
+  <!-- cluster C: cs.LG -->
+  <path class="cline" style="--len:380;--dl:1.5s;stroke:#ffd479"
+    d="M860,286 L905,232 L958,262 L1010,208 L1058,248 M958,262 L1016,300"/>
+  <g fill="#eaf2ff">
+    <circle class="tw" style="--d:3.7s;--dl:1.2s" cx="860" cy="286" r="3.2"/>
+    <circle class="tw" style="--d:4.5s;--dl:.3s" cx="905" cy="232" r="3.2"/>
+    <circle class="tw" style="--d:3.4s;--dl:2.2s" cx="958" cy="262" r="3.4"/>
+    <circle class="tw" style="--d:4.8s;--dl:1.5s" cx="1010" cy="208" r="3.2"/>
+    <circle class="tw" style="--d:3.9s;--dl:.6s" cx="1058" cy="248" r="3.2"/>
+    <circle class="tw" style="--d:4.2s;--dl:1.9s" cx="1016" cy="300" r="3.2"/>
+    <circle class="tw" style="--d:3.6s;--dl:2.6s" cx="840" cy="230" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:4.6s;--dl:.9s" cx="884" cy="332" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:3.3s;--dl:1.7s" cx="1082" cy="300" r="2.5" fill="#c9d6f5"/>
+    <circle class="tw" style="--d:4.9s;--dl:2.4s" cx="1044" cy="168" r="2.5" fill="#c9d6f5"/>
+  </g>
+  <path fill="#ffd479"
+    d="M0,-10 C1.4,-3 3,-1.4 10,0 C3,1.4 1.4,3 0,10 C-1.4,3 -3,1.4 -10,0 C-3,-1.4 -1.4,-3 0,-10 Z">
+    <animateTransform attributeName="transform" type="rotate" dur="24s" repeatCount="indefinite"
+      values="translate(958,262) rotate(0); translate(958,262) rotate(360)"/>
+  </path>
+  <g class="lab" opacity="0">
+    <animate attributeName="opacity" dur="12s" begin="1.5s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.08;.8;.88;1"/>
+    <animateTransform attributeName="transform" type="translate" dur="12s" begin="1.5s" repeatCount="indefinite" values="0 8;0 0;0 0;0 -4;0 -4" keyTimes="0;.08;.8;.88;1"/>
+    <rect x="870" y="361" width="180" height="30" rx="15" fill="#0f1730" stroke="#ffd479" stroke-opacity=".45"/>
+    <text class="pill" x="960" y="381" text-anchor="middle" fill="#ffd479">cs.LG · 147 papers</text>
+  </g>
+
+  <!-- footer -->
+  <g>
+    <circle cx="66" cy="430" r="3" fill="#465470"/>
+    <text class="foot" x="80" y="434">HDBSCAN noise</text>
+    <text class="foot" x="1140" y="434" text-anchor="end">fastembed · UMAP · HDBSCAN · pgvector</text>
+  </g>
+</svg>
