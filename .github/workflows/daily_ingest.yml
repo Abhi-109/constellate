@@ -12,8 +12,18 @@ on:
         required: false
         default: "1"
         type: string
+      since:
+        description: "First day to fetch, YYYY-MM-DD (inclusive; blank = use days_back)"
+        required: false
+        default: ""
+        type: string
+      until:
+        description: "Last day to fetch, YYYY-MM-DD (inclusive; blank = yesterday)"
+        required: false
+        default: ""
+        type: string
       max_pages:
-        description: "Max arXiv API pages to fetch (blank = auto: 50 daily, 400 for backfill)"
+        description: "Max arXiv API pages per day chunk (blank = auto: 50 daily, 400 for multi-day)"
         required: false
         default: ""
         type: string
@@ -66,9 +76,13 @@ jobs:
         run: python -m pytest -q
 
       - name: Ingest papers
+        # Each run fetches one UTC day per chunk (submittedDate range) and
+        # upserts it before moving on; --since/--until select an exact range.
         run: >
           python -m pipeline.ingest
           --days-back "${{ github.event.inputs.days_back || '1' }}"
+          ${{ github.event.inputs.since && format('--since {0}', github.event.inputs.since) || '' }}
+          ${{ github.event.inputs.until && format('--until {0}', github.event.inputs.until) || '' }}
           ${{ github.event.inputs.max_pages && format('--max-pages {0}', github.event.inputs.max_pages) || '' }}
 
       - name: Embed new papers
