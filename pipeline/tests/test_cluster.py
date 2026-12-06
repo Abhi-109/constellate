@@ -13,13 +13,19 @@ import pytest
 
 from pipeline.cluster import (
     ClusterInfo,
+    DEFAULT_MIN_SAMPLES,
+    EMBEDDING_DIM,
+    UMAP_N_NEIGHBORS,
+    cluster_papers,
     cosine_similarity,
     compute_cluster_keywords,
     format_preview,
     generate_topic_name,
     group_by_label,
     match_topics,
+    main,
     mean_vector,
+    parse_args,
     parse_vector,
     slugify,
     unique_slug,
@@ -247,6 +253,154 @@ def test_malformed_centroid_causes_no_crash() -> None:
 # ---------------------------------------------------------------------------
 # Preview report
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# CLI flags: --min-samples / --umap-neighbors
+# ---------------------------------------------------------------------------
+
+
+def test_cli_defaults_match_previous_behaviour() -> None:
+    args = parse_args([])
+
+    assert args.min_samples is DEFAULT_MIN_SAMPLES is None   # HDBSCAN default
+    assert args.umap_neighbors == UMAP_N_NEIGHBORS            # 15, unchanged
+
+
+def test_cli_accepts_min_samples_and_umap_neighbors() -> None:
+    args = parse_args(["--min-samples", "3", "--umap-neighbors", "25"])
+
+    assert args.min_samples == 3
+    assert args.umap_neighbors == 25
+
+
+def test_main_rejects_nonpositive_min_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_db() -> None:
+        raise AssertionError("validation must happen before the DB client is built")
+
+    monkeypatch.setattr("pipeline.cluster.create_supabase_client", _no_db)
+
+    assert main(["--min-samples", "0"]) == 1
+
+
+def test_main_rejects_too_few_umap_neighbors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_db() -> None:
+        raise AssertionError("validation must happen before the DB client is built")
+
+    monkeypatch.setattr("pipeline.cluster.create_supabase_client", _no_db)
+
+    assert main(["--umap-neighbors", "1"]) == 1
+
+
+def _fake_papers(n: int) -> list[dict]:
+    return [
+        {
+            "id": f"p{i}",
+            "title": f"paper {i} about widgets and gadgets",
+            "abstract": f"we study gadget {i} with a widget approach",
+            "published_at": "2026-12-01T00:00:00+00:00",
+            "url": f"https://example.org/{i}",
+            "embedding": [float(i + 1)] + [0.1] * (EMBEDDING_DIM - 1),
+        }
+        for i in range(n)
+    ]
+
+
+def test_cluster_papers_passes_min_samples_and_neighbors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The new flags must reach HDBSCAN and both UMAP reductions."""
+    import sys
+    import types
+
+    import numpy as np
+
+    captured: dict[str, object] = {"umap_neighbors": [], "hdbscan": None}
+
+    class FakeUMAP:
+        def __init__(self, **kwargs: object) -> None:
+            captured["umap_neighbors"].append(kwargs.get("n_neighbors"))
+
+        def fit_transform(self, matrix):
+            return np.zeros((len(matrix), 2), dtype=np.float32)
+
+    class FakeHDBSCAN:
+        def __init__(self, **kwargs: object) -> None:
+            captured["hdbscan"] = kwargs
+
+        def fit_predict(self, matrix):
+            n = len(matrix)
+            labels = np.full(n, -1, dtype=int)
+            labels[: n // 2] = 0
+            labels[n // 2 :] = 1
+            return labels
+
+    monkeypatch.setitem(sys.modules, "umap", types.SimpleNamespace(UMAP=FakeUMAP))
+    monkeypatch.setitem(sys.modules, "hdbscan", types.SimpleNamespace(HDBSCAN=FakeHDBSCAN))
+
+    papers = _fake_papers(20)
+    monkeypatch.setattr("pipeline.cluster.fetch_papers", lambda _client: papers)
+    monkeypatch.setattr("pipeline.cluster.fetch_topics", lambda _client: [])
+    monkeypatch.setattr("pipeline.cluster.save_scatter_plot", lambda *a, **k: None)
+
+    summary = cluster_papers(
+        object(),
+        min_cluster_size=10,
+        min_samples=3,
+        umap_neighbors=7,
+        top_keywords=4,
+        match_threshold=0.6,
+        random_state=42,
+        plot_path="unused.png",
+        dry_run=True,
+    )
+
+    assert summary["clusters"] == 2
+    assert captured["umap_neighbors"] == [7, 7]              # clustering + map reduction
+    hdbscan_kwargs = captured["hdbscan"]
+    assert hdbscan_kwargs["min_samples"] == 3
+    assert hdbscan_kwargs["min_cluster_size"] == 10
+
+
+def test_cluster_papers_default_leaves_hdbscan_min_samples_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    import numpy as np
+
+    captured: dict[str, object] = {}
+
+    class FakeUMAP:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def fit_transform(self, matrix):
+            return np.zeros((len(matrix), 2), dtype=np.float32)
+
+    class FakeHDBSCAN:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def fit_predict(self, matrix):
+            labels = np.full(len(matrix), -1, dtype=int)
+            labels[0] = 0
+            return labels
+
+    monkeypatch.setitem(sys.modules, "umap", types.SimpleNamespace(UMAP=FakeUMAP))
+    monkeypatch.setitem(sys.modules, "hdbscan", types.SimpleNamespace(HDBSCAN=FakeHDBSCAN))
+    monkeypatch.setattr("pipeline.cluster.fetch_papers", lambda _client: _fake_papers(20))
+    monkeypatch.setattr("pipeline.cluster.fetch_topics", lambda _client: [])
+    monkeypatch.setattr("pipeline.cluster.save_scatter_plot", lambda *a, **k: None)
+
+    cluster_papers(
+        object(),
+        min_cluster_size=15,
+        top_keywords=4,
+        match_threshold=0.6,
+        random_state=42,
+        plot_path="unused.png",
+        dry_run=True,
+    )
+
+    assert captured["min_samples"] is None  # HDBSCAN's own default
 
 
 def test_format_preview_counts_noise_and_clusters() -> None:

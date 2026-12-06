@@ -53,6 +53,8 @@ UMAP_N_NEIGHBORS = 15
 UMAP_MIN_DIST = 0.1
 UMAP_METRIC = "cosine"              # embeddings are compared by cosine elsewhere
 DEFAULT_MIN_CLUSTER_SIZE = 15
+# None leaves HDBSCAN's own default in place (min_samples = min_cluster_size).
+DEFAULT_MIN_SAMPLES: int | None = None
 
 # --- Labelling / matching --------------------------------------------------
 DEFAULT_TOP_KEYWORDS = 4            # terms in the auto-generated topic name
@@ -455,6 +457,8 @@ def cluster_papers(
     client: Any,
     *,
     min_cluster_size: int,
+    min_samples: int | None = None,
+    umap_neighbors: int = UMAP_N_NEIGHBORS,
     top_keywords: int,
     match_threshold: float,
     random_state: int,
@@ -505,7 +509,7 @@ def cluster_papers(
     ]
     existing_slugs = {topic["slug"] for topic in existing_topics}
 
-    n_neighbors = max(2, min(UMAP_N_NEIGHBORS, n_papers - 1))
+    n_neighbors = max(2, min(umap_neighbors, n_papers - 1))
 
     # (a) reduce to CLUSTER_DIM for HDBSCAN
     logger.info("UMAP -> %d dims for clustering (random_state=%d)", CLUSTER_DIM, random_state)
@@ -520,6 +524,7 @@ def cluster_papers(
     # (b) HDBSCAN on the 10-dim output; -1 = noise (unclustered, stays on map)
     clusterer = hdbscan.HDBSCAN(
         min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
         metric="euclidean",
         cluster_selection_method="eom",
     )
@@ -696,6 +701,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=f"smallest HDBSCAN cluster to keep (default: {DEFAULT_MIN_CLUSTER_SIZE})",
     )
     parser.add_argument(
+        "--min-samples",
+        type=int,
+        default=DEFAULT_MIN_SAMPLES,
+        metavar="N",
+        help=(
+            "HDBSCAN min_samples: points needed for a dense core (default: "
+            "HDBSCAN's own default, i.e. equal to --min-cluster-size)"
+        ),
+    )
+    parser.add_argument(
+        "--umap-neighbors",
+        type=int,
+        default=UMAP_N_NEIGHBORS,
+        metavar="N",
+        help=f"UMAP n_neighbors for both reductions (default: {UMAP_N_NEIGHBORS})",
+    )
+    parser.add_argument(
         "--top-keywords",
         type=int,
         default=DEFAULT_TOP_KEYWORDS,
@@ -750,6 +772,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.min_cluster_size < 2:
         logger.error("--min-cluster-size must be >= 2")
         return 1
+    if args.min_samples is not None and args.min_samples < 1:
+        logger.error("--min-samples must be >= 1 (or omitted for the HDBSCAN default)")
+        return 1
+    if args.umap_neighbors < 2:
+        logger.error("--umap-neighbors must be >= 2")
+        return 1
     if args.top_keywords < 1:
         logger.error("--top-keywords must be >= 1")
         return 1
@@ -764,16 +792,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     logger.info(
-        "Constellate cluster | min_cluster_size=%d top_keywords=%d "
-        "match_threshold=%s random_state=%d dry_run=%s",
-        args.min_cluster_size, args.top_keywords, args.match_threshold,
-        args.random_state, args.dry_run,
+        "Constellate cluster | min_cluster_size=%d min_samples=%s "
+        "umap_neighbors=%d top_keywords=%d match_threshold=%s "
+        "random_state=%d dry_run=%s",
+        args.min_cluster_size, args.min_samples, args.umap_neighbors,
+        args.top_keywords, args.match_threshold, args.random_state, args.dry_run,
     )
 
     try:
         cluster_papers(
             client,
             min_cluster_size=args.min_cluster_size,
+            min_samples=args.min_samples,
+            umap_neighbors=args.umap_neighbors,
             top_keywords=args.top_keywords,
             match_threshold=args.match_threshold,
             random_state=args.random_state,
