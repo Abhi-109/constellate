@@ -2,24 +2,33 @@
 
 Pure logic only: no network, no database. The fixture is a trimmed arXiv Atom
 response with two versions of the same paper, one in-window paper and one
-paper outside the window.
+paper outside the window. The pagination-cap tests serve synthetic Atom pages
+from memory instead of calling arXiv.
 """
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+import pipeline.ingest as ingest_module
 from pipeline.ingest import (
+    BACKFILL_MAX_PAGES,
+    MAX_PAGES,
+    PAGE_SIZE,
     build_search_query,
     collapse_whitespace,
     compute_window,
     dedupe,
+    fetch_papers_in_window,
     filter_by_window,
     normalize_arxiv_id,
+    parse_args,
     parse_feed,
+    resolve_max_pages,
 )
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "arxiv_sample.xml"
@@ -195,3 +204,143 @@ def test_build_search_query() -> None:
     assert build_search_query() == (
         "cat:cs.LG OR cat:cs.CL OR cat:cs.CV OR cat:cs.AI"
     )
+
+
+# ---------------------------------------------------------------------------
+# Page cap (--max-pages) and truncation warning
+# ---------------------------------------------------------------------------
+
+IN_WINDOW_PUBLISHED = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+BEFORE_WINDOW_PUBLISHED = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+
+def _atom_page(entries: list[tuple[str, datetime]]) -> str:
+    """Build a synthetic arXiv Atom page (offline stand-in for arXiv)."""
+    blocks = []
+    for arxiv_id, published in entries:
+        stamp = published.strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocks.append(
+            "  <entry>\n"
+            f"    <id>http://arxiv.org/abs/{arxiv_id}v1</id>\n"
+            f"    <published>{stamp}</published>\n"
+            f"    <title>Paper {arxiv_id}</title>\n"
+            f"    <summary>Abstract for {arxiv_id}.</summary>\n"
+            "    <author><name>Test Author</name></author>\n"
+            '    <category term="cs.LG"/>\n'
+            "  </entry>"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+        + "\n".join(blocks)
+        + "\n</feed>\n"
+    )
+
+
+def _full_page(first_index: int) -> str:
+    """A full PAGE_SIZE page of in-window papers."""
+    return _atom_page(
+        [
+            (f"2401.{first_index + i:05d}", IN_WINDOW_PUBLISHED)
+            for i in range(PAGE_SIZE)
+        ]
+    )
+
+
+def _replay_pages(pages: list[str]):
+    """fetch_page replacement that replays `pages` keyed by start offset."""
+
+    def fake(client: object, query: str, start: int) -> str:
+        index = start // PAGE_SIZE
+        if index >= len(pages):
+            raise AssertionError(
+                f"asked for page {index}, but only {len(pages)} exist — "
+                "the pagination loop did not stop where expected"
+            )
+        return pages[index]
+
+    return fake
+
+
+def _ingest_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "constellate.ingest" and record.levelno >= logging.WARNING
+    ]
+
+
+def test_resolve_max_pages_defaults_to_daily_cap() -> None:
+    assert resolve_max_pages(1) == MAX_PAGES == 50
+
+
+def test_resolve_max_pages_raises_cap_for_backfill() -> None:
+    # ~440 papers/day over 100-per-page ≈ 124 pages for 28 days, so the
+    # daily cap of 50 would silently truncate a backfill.
+    assert resolve_max_pages(28) == BACKFILL_MAX_PAGES == 400
+
+
+def test_resolve_max_pages_explicit_value_wins() -> None:
+    assert resolve_max_pages(28, max_pages=10) == 10
+    assert resolve_max_pages(1, max_pages=999) == 999
+
+
+def test_parse_args_max_pages_is_auto_by_default() -> None:
+    assert parse_args([]).max_pages is None
+    assert parse_args(["--max-pages", "200"]).max_pages == 200
+
+
+def test_cap_hit_before_window_start_logs_warning(monkeypatch, caplog) -> None:
+    # Two full, fully in-window pages: nothing but the cap can stop the loop.
+    pages = [_full_page(0), _full_page(PAGE_SIZE)]
+    monkeypatch.setattr(ingest_module, "fetch_page", _replay_pages(pages))
+
+    with caplog.at_level(logging.DEBUG, logger="constellate.ingest"):
+        papers = fetch_papers_in_window(
+            WINDOW_START, WINDOW_END, delay=0, max_pages=2
+        )
+
+    assert len(papers) == 2 * PAGE_SIZE
+    warnings = _ingest_warnings(caplog)
+    assert len(warnings) == 1
+    assert "2-page cap" in warnings[0]
+    assert "truncated" in warnings[0]
+    assert "--max-pages" in warnings[0]
+
+
+def test_no_warning_when_window_start_reached_within_cap(
+    monkeypatch, caplog
+) -> None:
+    # Page 2 dips below the window start, so the loop stops normally.
+    older = [(f"2310.{i:05d}", BEFORE_WINDOW_PUBLISHED) for i in range(3)]
+    newer = [
+        (f"2401.{PAGE_SIZE + i:05d}", IN_WINDOW_PUBLISHED)
+        for i in range(PAGE_SIZE - 3)
+    ]
+    pages = [_full_page(0), _atom_page(newer + older)]
+    monkeypatch.setattr(ingest_module, "fetch_page", _replay_pages(pages))
+
+    with caplog.at_level(logging.DEBUG, logger="constellate.ingest"):
+        papers = fetch_papers_in_window(
+            WINDOW_START, WINDOW_END, delay=0, max_pages=50
+        )
+
+    assert _ingest_warnings(caplog) == []
+    # The three older entries are fetched but filtered out of the window.
+    assert len(papers) == 2 * PAGE_SIZE - 3
+
+
+def test_no_warning_when_feed_ends_before_cap(monkeypatch, caplog) -> None:
+    # A short page means arXiv ran out of results — not a truncation.
+    short = _atom_page(
+        [(f"2401.{i:05d}", IN_WINDOW_PUBLISHED) for i in range(PAGE_SIZE - 40)]
+    )
+    monkeypatch.setattr(ingest_module, "fetch_page", _replay_pages([short]))
+
+    with caplog.at_level(logging.DEBUG, logger="constellate.ingest"):
+        papers = fetch_papers_in_window(
+            WINDOW_START, WINDOW_END, delay=0, max_pages=50
+        )
+
+    assert len(papers) == PAGE_SIZE - 40
+    assert _ingest_warnings(caplog) == []
