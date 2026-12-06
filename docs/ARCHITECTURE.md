@@ -32,8 +32,8 @@ flowchart TD
     LLM -->|"digest markdown"| TG
 ```
 
-Stage 0 (this document, schema, config) feeds everything; stages 2–7 are not
-built yet — see the status table in `AGENTS.md`.
+Stage 0 (this document, schema, config) feeds everything; Stages 0–3 are built
+and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
 
 ## Components
 
@@ -41,7 +41,7 @@ built yet — see the status table in `AGENTS.md`.
 |---|---|---|---|
 | `pipeline/ingest.py` | GitHub Actions / local | daily cron, manual | `papers` |
 | `pipeline/embed.py` (Stage 2) | GitHub Actions / local | after ingest | `papers.embedding` |
-| `pipeline/cluster.py` (Stage 3) | GitHub Actions / local | after embed | `topics`, `papers.topic_id` |
+| `pipeline/cluster.py` (Stage 3) | GitHub Actions / local | weekly after embed | `topics`, `papers.topic_id`, `papers.map_x/map_y` |
 | `pipeline/trends.py` (Stage 4) | GitHub Actions / local | after cluster | `topics.trend_score` |
 | `web/` (Stage 5) | Vercel | on push | none (read-only) |
 | `pipeline/digest.py` (Stage 6) | GitHub Actions | weekly cron | none (Telegram out) |

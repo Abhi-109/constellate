@@ -17,7 +17,11 @@ Database: **Supabase (Postgres 15+) with pgvector**.
   (ONNX, no PyTorch) (Stage 2). NULL until the paper is embedded.
 - **All tables have RLS enabled.** The pipeline writes with the service role
   key (bypasses RLS). Public/anon access is added in Stage 5 if needed.
-- Every statement is idempotent (`create ... if not exists`).
+- Every statement is idempotent (`create ... if not exists`,
+  `alter ... add column if not exists`), so re-running
+  [`supabase/schema.sql`](../supabase/schema.sql) on an existing database is
+  safe and applies any later additive migration (e.g. Stage 3's
+  `papers.map_x` / `papers.map_y`).
 
 ## Entity relationship
 
@@ -30,7 +34,7 @@ erDiagram
 ## `papers`
 
 One row per arXiv paper. Written by Stage 1 (ingest), enriched by Stage 2
-(embedding) and Stage 3 (topic link).
+(embedding) and Stage 3 (topic link + star-map coordinates).
 
 | Column | Type | Notes |
 |---|---|---|
@@ -44,7 +48,8 @@ One row per arXiv paper. Written by Stage 1 (ingest), enriched by Stage 2
 | `url` | `text` not null | `https://arxiv.org/abs/<id>` |
 | `pdf_url` | `text` | `https://arxiv.org/pdf/<id>` |
 | `embedding` | `vector(384)` | NULL until Stage 2 |
-| `topic_id` | `bigint` FK → `topics` | NULL until Stage 3 |
+| `topic_id` | `bigint` FK → `topics` | NULL until Stage 3 (NULL = unclustered/noise) |
+| `map_x` / `map_y` | `double precision` | 2-dim UMAP star-map position (Stage 3) |
 | `created_at` | `timestamptz` | Row insert time |
 | `updated_at` | `timestamptz` | Last upsert |
 
@@ -59,6 +64,11 @@ Indexes:
 
 Ingest upserts `on conflict (id) do update` **without** the `embedding` column,
 so re-running ingest never wipes Stage 2's work.
+
+Stage 3 writes `topic_id`, `map_x` and `map_y` the same way: the upsert payload
+re-sends only the NOT NULL columns (`title`, `published_at`, `url`) plus those
+three fields, so `embedding`, `abstract`, `authors` and the rest are preserved
+(PostgREST updates only the columns present in the payload).
 
 ## `topics`
 

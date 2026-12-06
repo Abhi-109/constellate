@@ -105,9 +105,15 @@ python -m pipeline.ingest --days-back 30
 # vectorise papers that have no embedding yet (Stage 2)
 python -m pipeline.embed              # up to 500 pending (daily)
 python -m pipeline.embed --backfill   # one-off: everything pending
+
+# cluster embedded papers into topics (Stage 3)
+python -m pipeline.cluster --dry-run  # report + preview PNG, no DB writes
+python -m pipeline.cluster            # cluster and write topics + map coords
 ```
 
-The run logs counts: `fetched`, `inserted`, `skipped`.
+Ingest/embed log counts (`fetched`, `inserted`, `skipped`, `pending`). Clustering
+prints the number of clusters, sizes, noise % and each cluster's keywords, and
+saves a scatter preview to [`docs/assets/cluster_preview.png`](docs/assets/cluster_preview.png).
 
 ### 6. Tests
 
