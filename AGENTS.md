@@ -109,12 +109,29 @@ Done:
     HNSW index, RLS enabled, GRANTs for `service_role`
   - `.gitignore`, `.env.example`, `requirements.txt`, `LICENSE` (MIT)
 - **Stage 1 — Ingest** (`pipeline/ingest.py`)
-  - arXiv fetch for `cs.LG, cs.CL, cs.CV, cs.AI`; 3 s delay, exponential-backoff
-    retries, pagination with window-based stop and a `--max-pages` cap
-    (default 50/day, auto-raised to 400 for `--days-back > 1`, truncation
-    warning if the cap is hit before the window start), version-insensitive
-    dedupe by arXiv ID, idempotent upsert that never touches `embedding`/`topic_id`
-  - `--days-back N`, `--max-pages N`, `--dry-run`, fails fast on missing secrets
+  - arXiv fetch for `cs.LG, cs.CL, cs.CV, cs.AI`; **one UTC day chunk at a
+    time** with `submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]` (~5 pages per
+    chunk), so a backfill never pages deep into one result set — deep `start`
+    offsets were producing arXiv HTTP 500s on 28-day backfills
+  - **Each chunk is upserted as soon as it is fetched** (progress is
+    checkpointed; a failure loses at most one day), with a 5 s pause between
+    chunks
+  - Retries: up to 6 attempts on 429/500/502/503/504 and timeouts, honouring
+    `Retry-After` when arXiv sends it, otherwise 60 s doubling to a 5-minute
+    ceiling; 60 s read timeout (arXiv needs 40-60 s under load); any other
+    status fails immediately
+  - A chunk that still fails is logged and skipped so the remaining days run;
+    the process then exits non-zero listing the failed days, and a re-run with
+    `--since`/`--until` repairs exactly those
+  - Per-chunk `--max-pages` cap (default 50, auto-raised to 400 when the range
+    spans more than one day) with a truncation warning, version-insensitive
+    dedupe by arXiv ID, idempotent upsert that never touches
+    `embedding`/`topic_id`
+  - `--days-back N`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD` (both dates
+    inclusive; `--days-back` behaves exactly as before), `--max-pages N`,
+    `--dry-run`, fails fast on missing secrets
+  - `daily_ingest.yml` inputs: `days_back`, `since`, `until`, `max_pages`
+    (blank = auto), `backfill`; `timeout-minutes: 180`
   - Verified live against the real DB: exit 0, 591 papers, idempotent re-run
     reported `inserted=0 skipped=591 (already_in_db=591)`
 - **Stage 2 — Embed** (`pipeline/embed.py`)
@@ -168,7 +185,7 @@ Done:
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 73 passing (22 ingest + 21 embed + 30 cluster), no network/DB
+**Test suite:** 111 passing (60 ingest + 21 embed + 30 cluster), no network/DB
 in tests.
 
 **Outstanding manual steps:**

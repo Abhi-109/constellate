@@ -18,8 +18,8 @@ flowchart TD
     LLM["Gemini / Groq<br/>free API"]
     TG["Telegram<br/>digest channel"]
 
-    ARXIV -->|"HTTP, 3 s delay, retries, pagination"| ING
-    ING -->|"upsert by arXiv id"| SB
+    ARXIV -->|"HTTP, 3 s delay, retries, one day chunk at a time"| ING
+    ING -->|"upsert each day by arXiv id"| SB
     SB -->|"papers with null embedding"| EMB
     EMB -->|"vector(384)"| SB
     SB -->|"recent embedded papers"| CLU
@@ -64,21 +64,31 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
 
 ## Reliability rules
 
-- **Rate limiting:** one arXiv request every 3 s; exponential backoff (5 s, 10 s,
-  20 s) on 429/5xx/timeouts; max 3 attempts.
-- **Pagination:** `max_results=100`, stop when a page contains an entry older
-  than the window (results are sorted descending), stop if a page is short,
-  page cap via `--max-pages` (default 50/day, auto-raised to 400 for
-  multi-day backfills) with a truncation warning if it stops the run before
-  the window start.
+- **Rate limiting:** one arXiv request every 3 s plus a 5 s pause between day
+  chunks. Transient failures (HTTP 429/500/502/503/504 and timeouts) retry up
+  to 6 attempts: a `Retry-After` header is honoured when arXiv sends one,
+  otherwise the delay starts at 60 s and doubles to a 5-minute ceiling. Any
+  other status fails immediately.
+- **Day-chunked pagination:** the window is fetched one UTC day at a time with
+  `submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]`, so a query never pages deep
+  into one result set — deep `start` offsets are what produced arXiv HTTP 500s
+  on backfills. Inside a chunk: `max_results=100`, stop when a page contains an
+  entry older than the chunk (results are sorted descending) or when a page is
+  short; the per-chunk page cap (`--max-pages`, default 50, auto-raised to 400
+  for multi-day ranges) logs a truncation warning if it stops the run before
+  the chunk start.
+- **Checkpointed writes:** each chunk is upserted as soon as it is fetched, so
+  a mid-run failure loses at most one day instead of the whole window.
 - **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
   ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
   survives).
 - **Embedding idempotency:** Stage 2 only selects rows where
   `embedding IS NULL`, so daily runs process exactly the papers ingest just
   added, and `--backfill` can be re-run safely at any time.
-- **Failure behaviour:** a failed run exits non-zero so GitHub Actions marks it
-  failed; the next scheduled run retries the same window.
+- **Failure behaviour:** a failed day is logged and skipped so the remaining
+  chunks still run; the run then exits non-zero listing the failed days, so
+  GitHub Actions marks it failed and a re-run with `--since`/`--until` repairs
+  exactly those days.
 - **No secrets in code:** everything comes from env vars / GitHub Secrets.
 
 ## Security

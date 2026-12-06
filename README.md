@@ -14,8 +14,10 @@ the shape of the field.
 ## Features
 
 - **Daily ingest** — pulls yesterday's new papers for `cs.LG`, `cs.CL`, `cs.CV`
-  and `cs.AI` from the arXiv API, with rate limiting, retries, pagination and
-  dedupe by arXiv ID. Supports backfilling with `--days-back`.
+  and `cs.AI` from the arXiv API, one UTC day per chunk, with rate limiting,
+  `Retry-After`-aware backoff and dedupe by arXiv ID. Each day is saved as soon
+  as it is fetched; backfill with `--days-back` or an exact `--since`/`--until`
+  range.
 - **Embeddings** — every paper's title + abstract becomes a 384-dim vector
   (fastembed, `BAAI/bge-small-en-v1.5`) stored in Postgres (pgvector).
 - **Constellations** — UMAP reduces the vectors and HDBSCAN clusters them into
@@ -99,9 +101,12 @@ python -m pipeline.ingest --dry-run
 # insert yesterday's papers
 python -m pipeline.ingest
 
-# backfill the last 30 days (page cap auto-raises 50 -> 400)
+# backfill the last 30 days (per-day page cap auto-raises 50 -> 400)
 python -m pipeline.ingest --days-back 30
 python -m pipeline.ingest --days-back 30 --max-pages 200   # override the cap
+
+# exact date range (both dates inclusive, UTC)
+python -m pipeline.ingest --since 2026-11-08 --until 2026-11-30
 
 # vectorise papers that have no embedding yet (Stage 2)
 python -m pipeline.embed              # up to 500 pending (daily)
@@ -112,7 +117,11 @@ python -m pipeline.cluster --dry-run  # report + preview PNG, no DB writes
 python -m pipeline.cluster            # cluster and write topics + map coords
 ```
 
-Ingest/embed log counts (`fetched`, `inserted`, `skipped`, `pending`). Clustering
+Ingest/embed log counts (`fetched`, `inserted`, `skipped`, `pending`). Ingest
+fetches one day at a time and saves each day before starting the next, so a
+failure costs at most one day; failed days are listed at the end and the run
+exits non-zero — re-run with `--since <day> --until <day>` to repair just
+those. Clustering
 prints the number of clusters, sizes, noise % and each cluster's keywords, and
 saves a scatter preview to [`docs/assets/cluster_preview.png`](docs/assets/cluster_preview.png).
 
