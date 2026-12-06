@@ -2,33 +2,53 @@
 
 Pure logic only: no network, no database. The fixture is a trimmed arXiv Atom
 response with two versions of the same paper, one in-window paper and one
-paper outside the window. The pagination-cap tests serve synthetic Atom pages
-from memory instead of calling arXiv.
+paper outside the window. The pagination-cap and retry tests serve synthetic
+Atom pages / HTTP responses from memory instead of calling arXiv, and the
+chunked-ingest tests drive `ingest_chunks` with a fake fetcher and a fake
+Supabase client.
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Sequence
 
+import httpx
 import pytest
 
 import pipeline.ingest as ingest_module
 from pipeline.ingest import (
+    ARXIV_API_URL,
     BACKFILL_MAX_PAGES,
+    IngestStats,
+    MAX_ATTEMPTS,
     MAX_PAGES,
     PAGE_SIZE,
+    Paper,
+    build_day_query,
     build_search_query,
     collapse_whitespace,
     compute_window,
+    day_chunks,
     dedupe,
+    fetch_page,
     fetch_papers_in_window,
     filter_by_window,
+    ingest_chunks,
+    main,
     normalize_arxiv_id,
     parse_args,
     parse_feed,
+    parse_iso_date,
+    parse_retry_after,
     resolve_max_pages,
+    resolve_window,
+    retry_delay,
 )
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "arxiv_sample.xml"
@@ -344,3 +364,518 @@ def test_no_warning_when_feed_ends_before_cap(monkeypatch, caplog) -> None:
 
     assert len(papers) == PAGE_SIZE - 40
     assert _ingest_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# Date range (--since / --until) and day chunks
+# ---------------------------------------------------------------------------
+
+
+NOW = datetime(2026, 12, 5, 4, 20, tzinfo=timezone.utc)
+
+
+def _day(year: int, month: int, day: int) -> datetime:
+    return datetime(year, month, day, tzinfo=timezone.utc)
+
+
+def test_parse_iso_date_returns_utc_midnight() -> None:
+    assert parse_iso_date("2026-11-08") == _day(2026, 11, 8)
+
+
+def test_parse_iso_date_rejects_garbage() -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_iso_date("08/11/2026")
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_iso_date("2026-13-01")
+
+
+def test_resolve_window_defaults_to_days_back() -> None:
+    # No --since/--until: identical to the original compute_window behaviour.
+    assert resolve_window(1, now=NOW) == compute_window(1, now=NOW)
+    assert resolve_window(7, now=NOW) == compute_window(7, now=NOW)
+
+
+def test_resolve_window_since_only_runs_through_yesterday() -> None:
+    start, end = resolve_window(1, since=_day(2026, 12, 1), now=NOW)
+    assert start == _day(2026, 12, 1)
+    assert end == _day(2026, 12, 5)  # today, exclusive -> through yesterday
+
+
+def test_resolve_window_until_only_counts_back_from_until() -> None:
+    start, end = resolve_window(3, until=_day(2026, 11, 30), now=NOW)
+    assert start == _day(2026, 11, 28)
+    assert end == _day(2026, 12, 1)  # day after the inclusive --until
+
+
+def test_resolve_window_since_and_until_are_inclusive() -> None:
+    start, end = resolve_window(
+        99, since=_day(2026, 11, 8), until=_day(2026, 11, 30), now=NOW
+    )
+    assert start == _day(2026, 11, 8)
+    assert end == _day(2026, 12, 1)
+    # 8 Nov .. 30 Nov inclusive is exactly 23 days.
+    assert (end - start).days == 23
+
+
+def test_resolve_window_rejects_empty_or_inverted_ranges() -> None:
+    # --since today with no --until has nothing to fetch.
+    with pytest.raises(ValueError):
+        resolve_window(1, since=_day(2026, 12, 5), now=NOW)
+    # --since later than --until.
+    with pytest.raises(ValueError):
+        resolve_window(
+            1, since=_day(2026, 12, 10), until=_day(2026, 11, 30), now=NOW
+        )
+    with pytest.raises(ValueError):
+        resolve_window(0, now=NOW)
+
+
+def test_day_chunks_splits_an_aligned_window_into_days() -> None:
+    chunks = day_chunks(_day(2026, 12, 1), _day(2026, 12, 4))
+    assert chunks == [
+        (_day(2026, 12, 1), _day(2026, 12, 2)),
+        (_day(2026, 12, 2), _day(2026, 12, 3)),
+        (_day(2026, 12, 3), _day(2026, 12, 4)),
+    ]
+    # Contiguous: no gap and no overlap between neighbouring chunks.
+    assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:]))
+
+
+def test_day_chunks_slices_at_most_one_day_and_tiles_the_window() -> None:
+    start = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 3, 6, 0, tzinfo=timezone.utc)
+    chunks = day_chunks(start, end)
+    # One-day slices from the window start; the last one clamps to `end`.
+    assert chunks == [
+        (start, datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)),
+        (datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc), end),
+    ]
+    assert all(
+        a[1] == b[0] for a, b in zip(chunks, chunks[1:])
+    ), "chunks must tile the window without gaps"
+    assert all(
+        timedelta(0) < b - a <= timedelta(days=1) for a, b in chunks
+    ), "no empty or longer-than-a-day chunk"
+
+
+def test_day_chunks_single_day_and_rejects_empty_window() -> None:
+    start = _day(2026, 12, 1)
+    assert day_chunks(start, start + timedelta(days=1)) == [
+        (start, start + timedelta(days=1))
+    ]
+    with pytest.raises(ValueError):
+        day_chunks(start, start)
+
+
+def test_build_day_query_formats_the_submitted_date_range() -> None:
+    query = build_day_query(_day(2026, 12, 3), _day(2026, 12, 4), ("cs.LG", "cs.AI"))
+    assert query == (
+        "(cat:cs.LG OR cat:cs.AI) AND submittedDate:[202612030000 TO 202612040000]"
+    )
+
+
+def test_fetch_papers_in_window_queries_the_submitted_date(
+    monkeypatch,
+) -> None:
+    captured: dict[str, str] = {}
+    short = _atom_page([("2401.00001", IN_WINDOW_PUBLISHED)])
+
+    def fake(client: object, query: str, start: int) -> str:
+        captured["query"] = query
+        return short
+
+    monkeypatch.setattr(ingest_module, "fetch_page", fake)
+    fetch_papers_in_window(WINDOW_START, WINDOW_END, delay=0, max_pages=5)
+
+    assert captured["query"] == (
+        "(cat:cs.LG OR cat:cs.CL OR cat:cs.CV OR cat:cs.AI) "
+        "AND submittedDate:[202612030000 TO 202612050000]"
+    )
+
+
+def test_parse_args_reads_since_and_until() -> None:
+    args = parse_args(["--since", "2026-11-08", "--until", "2026-11-30"])
+    assert args.since == _day(2026, 11, 8)
+    assert args.until == _day(2026, 11, 30)
+
+    defaults = parse_args([])
+    assert defaults.since is None
+    assert defaults.until is None
+
+
+def test_parse_args_rejects_a_malformed_date() -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["--since", "08/11/2026"])
+
+
+# ---------------------------------------------------------------------------
+# Retry policy (429 / 5xx / timeouts)
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    """Minimal httpx.Response stand-in for fetch_page tests."""
+
+    def __init__(
+        self,
+        status_code: int,
+        text: str = "",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+        self.request = httpx.Request("GET", ARXIV_API_URL)
+
+    def raise_for_status(self) -> None:
+        raise httpx.HTTPStatusError(
+            f"HTTP {self.status_code}", request=self.request, response=self
+        )
+
+
+class _FakeArxivClient:
+    """Serves a scripted sequence of responses / exceptions, then complains."""
+
+    def __init__(self, script: list[object]) -> None:
+        self.script = list(script)
+        self.calls = 0
+
+    def get(self, url: str, params: object = None, timeout: object = None) -> object:
+        self.calls += 1
+        if not self.script:
+            raise AssertionError("fetch_page issued more requests than scripted")
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _SleepRecorder:
+    """Drop-in for the `time` module that records sleeps instead of waiting."""
+
+    def __init__(self) -> None:
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+
+def _record_sleeps(monkeypatch) -> list[float]:
+    recorder = _SleepRecorder()
+    monkeypatch.setattr(ingest_module, "time", recorder)
+    return recorder.sleeps
+
+
+def test_retry_delay_doubles_and_hits_the_ceiling() -> None:
+    delays = [retry_delay(attempt) for attempt in range(1, 7)]
+    assert delays == [60.0, 120.0, 240.0, 300.0, 300.0, 300.0]
+
+
+def test_retry_delay_honours_retry_after() -> None:
+    assert retry_delay(1, "17") == 17.0
+    assert retry_delay(5, " 120 ") == 120.0
+    assert retry_delay(1, "0") == 0.0
+
+
+def test_retry_delay_falls_back_when_retry_after_is_unusable() -> None:
+    assert retry_delay(1, None) == 60.0
+    assert retry_delay(1, "") == 60.0
+    assert retry_delay(2, "whenever") == 120.0
+
+
+def test_parse_retry_after_accepts_an_http_date() -> None:
+    header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=90))
+    parsed = parse_retry_after(header)
+    assert parsed is not None
+    assert 60 <= parsed <= 95
+
+
+def test_fetch_page_429_honours_retry_after_then_succeeds(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    client = _FakeArxivClient(
+        [
+            _FakeResponse(429, headers={"Retry-After": "17"}),
+            _FakeResponse(200, "<feed/>"),
+        ]
+    )
+
+    body = fetch_page(client, "cat:cs.LG", 0)
+
+    assert body == "<feed/>"
+    assert client.calls == 2
+    assert sleeps == [17.0]
+
+
+def test_fetch_page_backs_off_doubling_without_retry_after(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    client = _FakeArxivClient(
+        [_FakeResponse(429), _FakeResponse(503), _FakeResponse(200, "<feed/>")]
+    )
+
+    assert fetch_page(client, "cat:cs.LG", 0) == "<feed/>"
+    assert sleeps == [60.0, 120.0]
+
+
+def test_fetch_page_retries_timeouts(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    request = httpx.Request("GET", ARXIV_API_URL)
+    client = _FakeArxivClient(
+        [httpx.ReadTimeout("timed out", request=request), _FakeResponse(200, "<feed/>")]
+    )
+
+    assert fetch_page(client, "cat:cs.LG", 0) == "<feed/>"
+    assert sleeps == [60.0]
+
+
+def test_fetch_page_gives_up_after_max_attempts(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    client = _FakeArxivClient([_FakeResponse(500)] * MAX_ATTEMPTS)
+
+    with pytest.raises(RuntimeError, match=f"after {MAX_ATTEMPTS} attempts"):
+        fetch_page(client, "cat:cs.LG", 0)
+
+    assert client.calls == MAX_ATTEMPTS
+    # One sleep per failed attempt except the last, which raises instead.
+    assert sleeps == [60.0, 120.0, 240.0, 300.0, 300.0]
+
+
+def test_fetch_page_fails_fast_on_a_non_retryable_status(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    client = _FakeArxivClient([_FakeResponse(400)])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch_page(client, "cat:cs.LG", 0)
+
+    assert client.calls == 1
+    assert sleeps == []
+
+
+# ---------------------------------------------------------------------------
+# Chunked ingest: per-chunk upsert, failure isolation, resume
+# ---------------------------------------------------------------------------
+
+
+def _paper_for(day: datetime, index: int = 1) -> Paper:
+    """A synthetic paper published at noon on `day`."""
+    arxiv_id = f"2401.{day.strftime('%m%d')}{index:02d}"
+    return Paper(
+        id=arxiv_id,
+        title=f"Paper for {day.date()} #{index}",
+        abstract=f"Abstract for {day.date()}.",
+        authors=("Test Author",),
+        categories=("cs.LG",),
+        primary_category="cs.LG",
+        published_at=day.replace(hour=12),
+        url=f"https://arxiv.org/abs/{arxiv_id}",
+        pdf_url=f"https://arxiv.org/pdf/{arxiv_id}",
+    )
+
+
+class _FakeSupabaseTable:
+    def __init__(self, db: "_FakeSupabase") -> None:
+        self.db = db
+        self._ids: list[str] = []
+        self._rows: list[dict] | None = None
+
+    def select(self, *columns: str) -> "_FakeSupabaseTable":
+        return self
+
+    def in_(self, column: str, values: Sequence[str]) -> "_FakeSupabaseTable":
+        self._ids = list(values)
+        return self
+
+    def upsert(self, rows: list[dict], on_conflict: str | None = None) -> "_FakeSupabaseTable":
+        if on_conflict != "id":
+            raise AssertionError(f"unexpected on_conflict={on_conflict!r}")
+        self._rows = list(rows)
+        return self
+
+    def execute(self) -> SimpleNamespace:
+        if self._rows is not None:
+            self.db.upsert_batches.append(self._rows)
+            for row in self._rows:
+                self.db.rows[row["id"]] = row
+            return SimpleNamespace(data=None)
+        return SimpleNamespace(
+            data=[{"id": row_id} for row_id in self._ids if row_id in self.db.rows]
+        )
+
+
+class _FakeSupabase:
+    """Stand-in for the supabase client: remembers rows, records upserts."""
+
+    def __init__(self, existing: set[str] | None = None) -> None:
+        self.rows: dict[str, dict] = {row_id: {} for row_id in existing or set()}
+        self.upsert_batches: list[list[dict]] = []
+
+    def table(self, name: str) -> _FakeSupabaseTable:
+        if name != "papers":
+            raise AssertionError(f"unexpected table {name!r}")
+        return _FakeSupabaseTable(self)
+
+
+def _chunks(days: list[int], month: int = 12) -> list[tuple[datetime, datetime]]:
+    return day_chunks(_day(2026, month, days[0]), _day(2026, month, days[-1] + 1))
+
+
+def test_ingest_chunks_upserts_each_day_before_fetching_the_next(
+    monkeypatch,
+) -> None:
+    chunks = _chunks([1, 2, 3])
+    db = _FakeSupabase()
+    events: list[str] = []
+
+    real_insert = ingest_module.insert_papers
+
+    def recording_insert(client: object, papers: Sequence[Paper]) -> int:
+        events.append(f"insert {papers[0].published_at.date()}")
+        return real_insert(client, papers)
+
+    monkeypatch.setattr(ingest_module, "insert_papers", recording_insert)
+
+    def fake_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        events.append(f"fetch {start.date()}")
+        return [_paper_for(start)]
+
+    stats = ingest_chunks(
+        chunks, client=db, max_pages=50, chunk_pause=0, fetch=fake_fetch
+    )
+
+    assert stats.failed_days == []
+    assert stats.inserted == 3
+    assert len(db.upsert_batches) == 3, "one upsert per day chunk"
+    # Each day lands in the DB before the next day is even requested.
+    assert events == [
+        "fetch 2026-12-01",
+        "insert 2026-12-01",
+        "fetch 2026-12-02",
+        "insert 2026-12-02",
+        "fetch 2026-12-03",
+        "insert 2026-12-03",
+    ]
+
+
+def test_ingest_chunks_continues_after_a_failed_day(monkeypatch, caplog) -> None:
+    chunks = _chunks([1, 2, 3])
+    db = _FakeSupabase()
+    events: list[str] = []
+    failures = {date(2026, 12, 2)}
+
+    def fake_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        events.append(f"fetch {start.date()}")
+        if start.date() in failures:
+            raise RuntimeError(f"HTTP 500 on {start.date()}")
+        return [_paper_for(start)]
+
+    with caplog.at_level(logging.ERROR, logger="constellate.ingest"):
+        stats = ingest_chunks(
+            chunks, client=db, max_pages=50, chunk_pause=0, fetch=fake_fetch
+        )
+
+    # The failed day is reported, the days around it still run.
+    assert stats.failed_days == ["2026-12-02"]
+    assert stats.inserted == 2
+    assert set(db.rows) == {"2401.120101", "2401.120301"}
+    assert events == [
+        "fetch 2026-12-01",
+        "fetch 2026-12-02",
+        "fetch 2026-12-03",
+    ]
+    assert any("2026-12-02" in record.getMessage() for record in caplog.records)
+
+
+def test_rerun_after_a_failure_repairs_only_the_missing_day() -> None:
+    chunks = _chunks([1, 2, 3])
+    db = _FakeSupabase()
+    failures = {date(2026, 12, 2)}
+
+    def flaky_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        if start.date() in failures:
+            raise RuntimeError(f"HTTP 500 on {start.date()}")
+        return [_paper_for(start)]
+
+    first = ingest_chunks(
+        chunks, client=db, max_pages=50, chunk_pause=0, fetch=flaky_fetch
+    )
+    assert first.failed_days == ["2026-12-02"]
+    assert set(db.rows) == {"2401.120101", "2401.120301"}
+
+    # Re-run: days 1 and 3 were already committed, so only the missing
+    # day 2 is fetched and written again.
+    def healthy_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        return [_paper_for(start)]
+
+    second = ingest_chunks(
+        chunks, client=db, max_pages=50, chunk_pause=0, fetch=healthy_fetch
+    )
+
+    assert second.failed_days == []
+    assert second.inserted == 1, "only the missing day is written"
+    assert second.already_in_db == 2, "the two healthy days are skipped"
+    assert set(db.rows) == {"2401.120101", "2401.120201", "2401.120301"}
+    # Run 1 wrote days 1 and 3, run 2 wrote day 2 — nothing was re-sent.
+    assert len(db.upsert_batches) == 3
+
+
+def test_ingest_chunks_dry_run_writes_nothing() -> None:
+    chunks = _chunks([1, 2])
+
+    def fake_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        return [_paper_for(start)]
+
+    stats = ingest_chunks(
+        chunks, client=None, max_pages=50, chunk_pause=0, fetch=fake_fetch
+    )
+
+    assert stats.fetched == 2
+    assert stats.inserted == 0
+    assert stats.failed_days == []
+
+
+def test_ingest_chunks_pauses_between_days(monkeypatch) -> None:
+    sleeps = _record_sleeps(monkeypatch)
+    chunks = _chunks([1, 2, 3])
+
+    def fake_fetch(start, end, *, client=None, delay=0.0, max_pages=50):
+        return [_paper_for(start)]
+
+    ingest_chunks(
+        chunks, client=None, max_pages=50, chunk_pause=5.0, fetch=fake_fetch
+    )
+
+    # A pause before each day except the first — including after a failure.
+    assert sleeps == [5.0, 5.0]
+
+
+def test_main_exits_zero_when_every_day_succeeds(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ingest_module,
+        "ingest_chunks",
+        lambda chunks, *, client, max_pages: IngestStats(fetched=1, inserted=1),
+    )
+    assert main(["--dry-run"]) == 0
+
+
+def test_main_exits_nonzero_when_a_day_fails(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(
+        ingest_module,
+        "ingest_chunks",
+        lambda chunks, *, client, max_pages: IngestStats(
+            failed_days=["2026-12-04"]
+        ),
+    )
+    with caplog.at_level(logging.ERROR, logger="constellate.ingest"):
+        assert main(["--dry-run"]) == 1
+
+    assert any(
+        "2026-12-04" in record.getMessage() for record in caplog.records
+    ), "the failed day must be listed so a rerun can target it"
+
+
+def test_main_rejects_an_inverted_date_range() -> None:
+    assert (
+        main(
+            ["--since", "2026-12-10", "--until", "2026-12-01", "--dry-run"]
+        )
+        == 1
+    )
