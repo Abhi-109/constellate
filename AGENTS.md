@@ -110,9 +110,11 @@ Done:
   - `.gitignore`, `.env.example`, `requirements.txt`, `LICENSE` (MIT)
 - **Stage 1 — Ingest** (`pipeline/ingest.py`)
   - arXiv fetch for `cs.LG, cs.CL, cs.CV, cs.AI`; 3 s delay, exponential-backoff
-    retries, pagination with window-based stop and 50-page cap, version-insensitive
+    retries, pagination with window-based stop and a `--max-pages` cap
+    (default 50/day, auto-raised to 400 for `--days-back > 1`, truncation
+    warning if the cap is hit before the window start), version-insensitive
     dedupe by arXiv ID, idempotent upsert that never touches `embedding`/`topic_id`
-  - `--days-back N`, `--dry-run`, fails fast on missing secrets
+  - `--days-back N`, `--max-pages N`, `--dry-run`, fails fast on missing secrets
   - Verified live against the real DB: exit 0, 591 papers, idempotent re-run
     reported `inserted=0 skipped=591 (already_in_db=591)`
 - **Stage 2 — Embed** (`pipeline/embed.py`)

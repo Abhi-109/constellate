@@ -99,8 +99,9 @@ python -m pipeline.ingest --dry-run
 # insert yesterday's papers
 python -m pipeline.ingest
 
-# backfill the last 30 days
+# backfill the last 30 days (page cap auto-raises 50 -> 400)
 python -m pipeline.ingest --days-back 30
+python -m pipeline.ingest --days-back 30 --max-pages 200   # override the cap
 
 # vectorise papers that have no embedding yet (Stage 2)
 python -m pipeline.embed              # up to 500 pending (daily)

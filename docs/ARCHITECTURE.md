@@ -68,7 +68,9 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
   20 s) on 429/5xx/timeouts; max 3 attempts.
 - **Pagination:** `max_results=100`, stop when a page contains an entry older
   than the window (results are sorted descending), stop if a page is short,
-  hard cap of 50 pages per run.
+  page cap via `--max-pages` (default 50/day, auto-raised to 400 for
+  multi-day backfills) with a truncation warning if it stops the run before
+  the window start.
 - **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
   ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
   survives).
