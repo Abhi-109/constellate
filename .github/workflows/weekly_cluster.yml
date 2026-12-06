@@ -15,6 +15,11 @@ on:
         required: false
         default: "15"
         type: string
+      min_samples:
+        description: "HDBSCAN min_samples (blank = HDBSCAN default)"
+        required: false
+        default: "3"
+        type: string
       top_keywords:
         description: "Terms per auto-generated topic name"
         required: false
@@ -65,5 +70,6 @@ jobs:
         run: >-
           python -m pipeline.cluster
           --min-cluster-size "${{ github.event.inputs.min_cluster_size || '15' }}"
+          --min-samples "${{ github.event.inputs.min_samples || '3' }}"
           --top-keywords "${{ github.event.inputs.top_keywords || '4' }}"
           ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}

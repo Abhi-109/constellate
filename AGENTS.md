@@ -205,9 +205,14 @@ in tests.
    (repo → Settings → Secrets and variables → Actions) — without them the
    scheduled Actions fail. (Project, schema, GRANTs, local `.env`, full embed
    backfill are done.)
-2. **Re-run `supabase/schema.sql` in the Supabase SQL editor** (or just its two
-   `alter table papers add column if not exists map_x/map_y` lines) to add the
-   Stage 3 map columns. Required before `python -m pipeline.cluster` can write;
-   the `--dry-run` works without them.
+2. ~~Re-run `supabase/schema.sql` for the `map_x`/`map_y` columns~~ — **done**;
+   both columns verified present, so `pipeline.cluster` can write.
+
+**Stage 3 tuning (live):** `--min-samples` / `--umap-neighbors` flags added.
+On 12,555 papers, `min_cluster_size=15 min_samples=3` gave **160 clusters,
+35.7% noise** (vs 43.8% at the old HDBSCAN default) and was written to the DB:
+160 rows in `topics`, 8,069 papers with `topic_id`, 12,555 with `map_x`.
+`weekly_cluster.yml` now defaults to `min_cluster_size=15 min_samples=3`.
+Preview PNGs for every sweep live in `docs/assets/cluster_preview*.png`.
 
 **Next:** Stage 4 (Trends) — blocked on the user's explicit go-ahead.
