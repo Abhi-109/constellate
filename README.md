@@ -2,6 +2,8 @@
 
 > Constellate maps the night sky of research. A daily pipeline pulls new arXiv papers, embeds them, clusters them into topics with UMAP + HDBSCAN, and shows trends on an interactive star-map. An LLM sends a weekly digest matched to your interests.
 
+<img src="docs/assets/hero-banner.svg" alt="Constellate — animated night-sky banner: constellation lines draw themselves into the title over a twinkling star field">
+
 ## The problem
 
 arXiv publishes hundreds of new machine-learning papers every day. You cannot read
@@ -25,7 +27,14 @@ the shape of the field.
 - **Weekly digest** — an LLM (Gemini or Groq free tier) summarises the week's
   papers matched to your interests and sends them to you on Telegram.
 
+<img src="docs/assets/constellation-cluster.svg" alt="One day of papers becomes three constellations: cs.CL, cs.CV and cs.LG clusters linked by neighbour lines, with HDBSCAN noise points in grey">
+
 ## Architecture
+
+<img src="docs/assets/pipeline-flow.svg" alt="Constellate pipeline diagram: arXiv API to ingest.py to Supabase with pgvector, feeding embed, cluster and trends stages, which feed the Next.js star map and a weekly LLM digest on Telegram">
+
+<details>
+<summary>ASCII data-flow diagram</summary>
 
 ```
 arXiv API ──▶ pipeline/ingest.py ──▶ Supabase (Postgres + pgvector)
@@ -38,6 +47,8 @@ arXiv API ──▶ pipeline/ingest.py ──▶ Supabase (Postgres + pgvector)
                                                        ▼
                                     Next.js star-map (Vercel)  +  weekly LLM digest → Telegram
 ```
+
+</details>
 
 Everything runs on free tiers: GitHub Actions (schedules), Supabase (database),
 Vercel (hosting), Gemini/Groq free API (LLM). Full details live in
@@ -120,10 +131,12 @@ constellate/
 │   ├── ingest.py             # Stage 1: arXiv ingest
 │   └── tests/
 ├── web/                      # Next.js frontend (Stage 5)
-├── docs/                     # PRD, architecture, data schema
+├── docs/                     # PRD, architecture, data schema, README assets
 ├── supabase/schema.sql       # full database schema
 └── .github/workflows/        # daily ingest on GitHub Actions
 ```
+
+<img src="docs/assets/divider.svg" alt="">
 
 ## Roadmap
 
@@ -139,6 +152,8 @@ constellate/
 | 7 | Polish and deploy | ⬜ |
 
 See [`AGENTS.md`](AGENTS.md) for the current status and conventions.
+
+<img src="docs/assets/divider.svg" alt="">
 
 ## License
 
