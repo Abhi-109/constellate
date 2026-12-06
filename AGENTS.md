@@ -84,7 +84,7 @@ constellate/
 |---|---|---|---|
 | 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | ✅ complete |
 | 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ✅ complete |
-| 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | 🔄 in progress |
+| 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ✅ complete |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ⬜ not started |
 | 4 | Trends | Score constellations over time, trending topics | ⬜ not started |
 | 5 | Map UI | Next.js interactive star-map on Vercel | ⬜ not started |
@@ -95,21 +95,7 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 2 — in progress. Stage 1 — complete.**
-
-In progress: Stage 2 (Embed) with fastembed + `BAAI/bge-small-en-v1.5`.
-
-Also confirmed since the last update:
-
-- All 6 commits pushed to `origin/main` (commit emails rewritten to the GitHub
-  noreply address after GH007 blocked the push).
-- Real credentials live only in git-ignored `.env`; `.env.example` restored to
-  placeholders (a secret was caught there before it could be pushed).
-- `schema.sql` re-run by the user with the added `GRANT` statements —
-  `service_role` can now read/write all tables.
-- Stage 1 verified end-to-end against the real database:
-  `python -m pipeline.ingest --days-back 2` → exit 0, 591 papers present,
-  re-run reported `inserted=0 skipped=591 already_in_db=591` (idempotent).
+**Stage 2 — complete. Stage 3 — not started (waiting for the user's go-ahead).**
 
 Done:
 
@@ -119,46 +105,43 @@ Done:
     `docs/ARCHITECTURE.md` (Mermaid data flow), `docs/DATA_SCHEMA.md`
   - `supabase/schema.sql` — `papers` (id, title, abstract, authors, categories,
     published_at, url, embedding `vector(384)`), `topics`, `user_interests`,
-    HNSW index, RLS enabled on all tables
+    HNSW index, RLS enabled, GRANTs for `service_role`
   - `.gitignore`, `.env.example`, `requirements.txt`, `LICENSE` (MIT)
-  - `web/.gitkeep` placeholder for the Stage 5 Next.js app
-- **Stage 1 — Ingest**
-  - `pipeline/ingest.py`: fetches papers submitted in the UTC day window from the
-    arXiv API for `cs.LG, cs.CL, cs.CV, cs.AI`; 3 s delay between requests,
-    exponential-backoff retries (429/5xx/timeouts, 3 attempts), pagination
-    (100/page, stop when the window is passed, 50-page cap), dedupe by arXiv ID
-    (version-insensitive), idempotent upsert into Supabase that never touches
-    `embedding`/`topic_id`
-  - `--days-back N` for backfilling, `--dry-run` to fetch without DB writes,
-    fails fast with a clear message when secrets are missing
-  - `pipeline/tests/` — 22 tests covering ID normalisation, parsing, whitespace
-    collapsing, window boundaries, dedupe and window computation (no network)
-  - `.github/workflows/daily_ingest.yml` — daily cron `20 4 * * *` UTC,
-    manual `workflow_dispatch` with a `days_back` input, runs the test suite
-    first, secrets from GitHub Secrets
-  - Verified locally: `python -m pytest -q` → 22 passed; live dry-run with
-    `--days-back 2` → 591 papers fetched across 6 pages
+- **Stage 1 — Ingest** (`pipeline/ingest.py`)
+  - arXiv fetch for `cs.LG, cs.CL, cs.CV, cs.AI`; 3 s delay, exponential-backoff
+    retries, pagination with window-based stop and 50-page cap, version-insensitive
+    dedupe by arXiv ID, idempotent upsert that never touches `embedding`/`topic_id`
+  - `--days-back N`, `--dry-run`, fails fast on missing secrets
+  - Verified live against the real DB: exit 0, 591 papers, idempotent re-run
+    reported `inserted=0 skipped=591 (already_in_db=591)`
+- **Stage 2 — Embed** (`pipeline/embed.py`)
+  - fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX/CPU, **no PyTorch** —
+    chosen by the user over sentence-transformers)
+  - embeds `title + abstract` in batches of 64, only rows where
+    `embedding IS NULL` (oldest first); default cap 500/run; `--backfill` loops
+    until the queue is empty; `--dry-run` reports the pending count
+  - rejects NaN/Inf and wrong-dimension vectors; guard against non-persisting writes
+  - **Bug found and fixed live:** a `{id, embedding}`-only upsert failed with
+    `23502` because Postgres validates NOT NULL on the incoming tuple *before*
+    `ON CONFLICT` resolves — the payload now re-sends `title`, `published_at`,
+    `url`; regression test in `test_embed.py`
+  - Daily workflow: tests → ingest → embed steps, `actions/cache` for the model,
+    `workflow_dispatch` boolean `backfill` input for one-off runs
+  - **Verified live:** full backfill against the real DB → **3423/3423 papers
+    embedded, 0 pending, samples all dim=384** (resumable — continued cleanly
+    after a mid-run server restart)
+- **Housekeeping:** commits pushed to `origin/main` with GitHub noreply emails
+  (after GH007 blocked the push); real credentials live only in git-ignored
+  `.env` — a secret was caught in `.env.example` and removed before any push.
+  User's untracked `docs/assets/*.svg` work left untouched.
 
-- **Verified live (Stage 1):** after the user re-ran `schema.sql` with the new
-  GRANTs, `python -m pipeline.ingest --days-back 2` ran against the real
-  Supabase project → exit 0; 591 papers stored; idempotent re-run reported
-  `inserted=0 skipped=591 (already_in_db=591)`.
-- **Housekeeping:** all commits pushed to `origin/main` (author emails rewritten
-  to the GitHub noreply address after GH007 blocked the push); real credentials
-  moved from `.env.example` into git-ignored `.env` before any push.
-
-**In progress — Stage 2 (Embed):**
-
-- fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX/CPU, no PyTorch)
-- embeds `title + abstract` in batches, only where `embedding IS NULL`
-- `--backfill` one-off mode, `--dry-run`, model cache for CI
-- daily workflow step that runs after ingest; tests
+**Test suite:** 43 passing (22 ingest + 21 embed), no network/DB in tests.
 
 **Outstanding manual step:**
 
 1. GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
    (repo → Settings → Secrets and variables → Actions) — without them the
    scheduled Action fails at 04:20 UTC. Everything else (project, schema,
-   GRANTs, local `.env`) is done.
+   GRANTs, local `.env`, full embed backfill) is done.
 
-**Next:** finish Stage 2, then wait for the user's go-ahead before Stage 3.
+**Next:** Stage 3 (Cluster — UMAP + HDBSCAN) — blocked on the user's explicit go-ahead.
