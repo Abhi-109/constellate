@@ -12,6 +12,11 @@ on:
         required: false
         default: "1"
         type: string
+      max_pages:
+        description: "Max arXiv API pages to fetch (blank = auto: 50 daily, 400 for backfill)"
+        required: false
+        default: ""
+        type: string
       backfill:
         description: "Also embed ALL pending papers (one-off backfill)"
         required: false
@@ -28,7 +33,9 @@ concurrency:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 180 min: a long backfill (e.g. --days-back 28 at ~440 papers/day)
+    # plus embedding has to fit in one run.
+    timeout-minutes: 180
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -62,6 +69,7 @@ jobs:
         run: >
           python -m pipeline.ingest
           --days-back "${{ github.event.inputs.days_back || '1' }}"
+          ${{ github.event.inputs.max_pages && format('--max-pages {0}', github.event.inputs.max_pages) || '' }}
 
       - name: Embed new papers
         run: >
