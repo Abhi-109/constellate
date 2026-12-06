@@ -1,0 +1,790 @@
+"""Constellate — Stage 3: cluster papers into topics and place them on the map.
+
+Loads every embedded paper, runs UMAP twice (10 dims for clustering, 2 dims for
+map coordinates) with a fixed random_state so results are reproducible, clusters
+the 10-dim output with HDBSCAN, and writes:
+
+  * `topics` rows  — slug, keyword name, centroid, paper_count, timestamps
+  * `papers.topic_id` — which constellation each paper belongs to
+  * `papers.map_x` / `map_y` — 2-dim star-map coordinates
+
+Noise points (HDBSCAN label -1) are treated as "unclustered": they keep map
+coordinates but get `topic_id = NULL`.
+
+Topic identity is stable across runs: new clusters are matched to existing
+topics by centroid cosine similarity, so a topic keeps its `id` week to week.
+
+Usage:
+    python -m pipeline.cluster --dry-run   # report + preview PNG, no DB writes
+    python -m pipeline.cluster             # cluster and write to Supabase
+
+Secrets (never hardcode): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import re
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+from dotenv import load_dotenv
+
+from pipeline.embed import EMBEDDING_DIM, chunked
+from pipeline.ingest import create_supabase_client
+
+logger = logging.getLogger("constellate.cluster")
+
+# --- UMAP / HDBSCAN configuration -----------------------------------------
+CLUSTER_DIM = 10                   # UMAP dims fed into HDBSCAN
+MAP_DIM = 2                         # UMAP dims stored as map_x / map_y
+RANDOM_STATE = 42                   # fixed so runs are reproducible
+UMAP_N_NEIGHBORS = 15
+UMAP_MIN_DIST = 0.1
+UMAP_METRIC = "cosine"              # embeddings are compared by cosine elsewhere
+DEFAULT_MIN_CLUSTER_SIZE = 15
+
+# --- Labelling / matching --------------------------------------------------
+DEFAULT_TOP_KEYWORDS = 4            # terms in the auto-generated topic name
+DEFAULT_MATCH_THRESHOLD = 0.6       # cosine sim to adopt an existing topic id
+MIN_PAPERS = 10                     # below this, clustering is meaningless
+
+# --- Writes ----------------------------------------------------------------
+VECTOR_DECIMALS = 7                 # centroid precision (matches embed.py)
+MAP_DECIMALS = 6                    # map coordinate precision
+PAPER_WRITE_BATCH = 500
+FETCH_PAGE_SIZE = 1000              # PostgREST default row cap
+DEFAULT_PLOT_PATH = "docs/assets/cluster_preview.png"
+
+_TOKEN_RE = re.compile(r"[^a-z0-9]+")
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (no I/O — unit tested)
+# ---------------------------------------------------------------------------
+
+
+def parse_vector(value: Any) -> list[float]:
+    """Decode a pgvector value from PostgREST into floats.
+
+    PostgREST returns `vector` columns as a string like `'[0.1,0.2,...]'`;
+    some paths hand back an already-decoded list. Both are accepted.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = json.loads(value)
+    return [float(v) for v in value]
+
+
+def slugify(text: str) -> str:
+    """URL-safe slug; falls back to 'topic' when nothing alnum survives."""
+    slug = _TOKEN_RE.sub("-", text.lower()).strip("-")
+    return slug or "topic"
+
+
+def unique_slug(base: str, taken: set[str]) -> str:
+    """Return `base` (or `base-2`, `base-3`, ...) not already in `taken`.
+
+    Adds the result to `taken` so successive calls never collide.
+    """
+    slug = base
+    suffix = 2
+    while slug in taken:
+        slug = f"{base}-{suffix}"
+        suffix += 1
+    taken.add(slug)
+    return slug
+
+
+def mean_vector(vectors: Sequence[Sequence[float]]) -> list[float]:
+    """Element-wise mean of equal-length vectors (the topic centroid)."""
+    if not vectors:
+        raise ValueError("mean_vector requires at least one vector")
+    dim = len(vectors[0])
+    totals = [0.0] * dim
+    for vector in vectors:
+        if len(vector) != dim:
+            raise ValueError("all vectors must share the same dimension")
+        for i, value in enumerate(vector):
+            totals[i] += float(value)
+    count = len(vectors)
+    return [round(total / count, VECTOR_DECIMALS) for total in totals]
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Cosine similarity in [0, 1] for non-negative-ish embedding space.
+
+    Returns 0.0 for a dimension mismatch or a zero vector (never raises), so
+    a malformed stored centroid simply fails to match.
+    """
+    if len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b):
+        dot += float(x) * float(y)
+        norm_a += float(x) * float(x)
+        norm_b += float(y) * float(y)
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / math.sqrt(norm_a * norm_b)
+
+
+def compute_cluster_keywords(
+    clusters: Sequence[Sequence[str]],
+    top_n: int = DEFAULT_TOP_KEYWORDS,
+) -> list[list[str]]:
+    """Class-based TF-IDF (c-TF-IDF) keywords for each cluster.
+
+    Every cluster's documents are concatenated into one "class document" and
+    TF-IDF is computed *across* clusters, so a term that is frequent inside one
+    cluster but rare elsewhere ranks highest (the approach BERTopic uses).
+    `sublinear_tf` damps runaway term counts, so a word like "model" that
+    appears in every cluster cannot crowd out a distinctive term.
+
+    Returns one list of up to `top_n` terms per cluster, in input order; a
+    cluster whose text yields no usable terms gets an empty list.
+    """
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    if not clusters:
+        return []
+    documents = [" ".join(docs).strip() for docs in clusters]
+    if all(not document for document in documents):
+        return [[] for _ in clusters]
+
+    vectorizer = TfidfVectorizer(
+        sublinear_tf=True,
+        stop_words="english",
+        lowercase=True,
+        token_pattern=r"(?u)\b[a-zA-Z][a-zA-Z0-9]+\b",  # starts with a letter
+    )
+    try:
+        matrix = vectorizer.fit_transform(documents)
+    except ValueError:
+        # Empty vocabulary: every token was a stopword, number or too short.
+        return [[] for _ in clusters]
+
+    terms = vectorizer.get_feature_names_out()
+    results: list[list[str]] = []
+    for row in range(matrix.shape[0]):
+        scores = matrix[row].toarray().ravel()
+        ranked = sorted(
+            ((terms[i], float(scores[i])) for i in range(len(terms)) if scores[i] > 0),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        results.append([term for term, _ in ranked[:top_n]])
+    return results
+
+
+def generate_topic_name(terms: Sequence[str]) -> str:
+    """Turn keyword terms into a human-readable topic name.
+
+    LLM NAMING HOOK (Stage 4 / Stage 6): replace the body of this function
+    with a Gemini/Groq call that turns `terms` (plus a few representative
+    titles) into a short natural-language name, e.g. "Diffusion Models for
+    Image Synthesis". Keep the `(terms) -> str` signature so `cluster.py` and
+    its callers stay unchanged when the LLM lands.
+    """
+    return ", ".join(terms) if terms else "unlabelled topic"
+
+
+def group_by_label(labels: Sequence[int]) -> dict[int, list[int]]:
+    """Map each non-noise HDBSCAN label to the indices of its member papers.
+
+    Noise (label -1) is excluded: those papers are "unclustered" but still get
+    map coordinates.
+    """
+    groups: dict[int, list[int]] = {}
+    for index, label in enumerate(labels):
+        if int(label) == -1:
+            continue
+        groups.setdefault(int(label), []).append(index)
+    return groups
+
+
+def match_topics(
+    new_centroids: Sequence[Sequence[float]],
+    existing_topics: Sequence[Mapping[str, Any]],
+    threshold: float = DEFAULT_MATCH_THRESHOLD,
+) -> dict[int, int]:
+    """Match new cluster centroids to existing topics by cosine similarity.
+
+    This is what keeps topic IDs stable week to week: a re-run that finds a
+    similar cluster adopts the existing `topics.id` instead of minting a new
+    one. Greedy over pairs sorted by similarity (desc), so each existing topic
+    and each new cluster is used at most once and the best matches win.
+
+    Returns `{new_cluster_index: existing_topic_id}` for matches at or above
+    `threshold`; unmatched clusters are simply absent (they become new topics).
+    """
+    pairs: list[tuple[float, int, int]] = []
+    for index, centroid in enumerate(new_centroids):
+        for topic in existing_topics:
+            existing_centroid = topic.get("centroid")
+            if not existing_centroid:
+                continue
+            # A stored centroid of the wrong length is malformed data: never
+            # match it, whatever the threshold says.
+            if len(existing_centroid) != len(centroid):
+                continue
+            similarity = cosine_similarity(centroid, existing_centroid)
+            if similarity >= threshold:
+                pairs.append((similarity, index, int(topic["id"])))
+
+    # Best similarity first; tie-break on cluster index then topic id for a
+    # deterministic result on every run.
+    pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+    used_clusters: set[int] = set()
+    used_topics: set[int] = set()
+    matches: dict[int, int] = {}
+    for _, index, topic_id in pairs:
+        if index in used_clusters or topic_id in used_topics:
+            continue
+        used_clusters.add(index)
+        used_topics.add(topic_id)
+        matches[index] = topic_id
+    return matches
+
+
+def format_preview(
+    n_papers: int,
+    clusters: Sequence["ClusterInfo"],
+    n_noise: int,
+    n_matched: int,
+    plot_path: str,
+    dry_run: bool,
+) -> str:
+    """Human-readable summary printed by --dry-run (and after a real run)."""
+    mode = "dry run — no database writes" if dry_run else "writing to Supabase"
+    lines = [f"Constellate cluster preview ({mode})"]
+    noise_pct = (100.0 * n_noise / n_papers) if n_papers else 0.0
+    lines.append(
+        f"papers: {n_papers} | clusters: {len(clusters)} | "
+        f"unclustered (noise): {n_noise} ({noise_pct:.1f}%)"
+    )
+    if clusters:
+        sizes = sorted(len(c.members) for c in clusters)
+        lines.append(
+            f"cluster sizes: min {sizes[0]} | median {sizes[len(sizes) // 2]} | "
+            f"max {sizes[-1]}"
+        )
+        matched = sum(1 for c in clusters if c.matched)
+        lines.append(
+            f"topic matching: {matched} matched existing | "
+            f"{len(clusters) - matched} new topics"
+        )
+        lines.append("")
+        for position, cluster in enumerate(clusters):
+            state = "matched" if cluster.matched else "new"
+            lines.append(
+                f"  #{position:02d} ({len(cluster.members):>4} papers, {state:>7}): "
+                f"{', '.join(cluster.keywords) or '(no keywords)'}"
+            )
+    else:
+        lines.append("no clusters found — every paper is unclustered")
+    lines.append("")
+    lines.append(f"preview plot: {plot_path}")
+    return "\n".join(lines)
+
+
+@dataclass
+class ClusterInfo:
+    """One cluster's results, from computation through to the DB write."""
+
+    label: int                       # HDBSCAN label
+    members: list[int]               # indices into the loaded papers
+    centroid: list[float]            # mean of member embeddings (384-dim)
+    keywords: list[str] = field(default_factory=list)
+    name: str = ""
+    slug: str = ""
+    topic_id: int | None = None      # existing id, or filled in after insert
+    matched: bool = False            # True when adopted from an existing topic
+
+
+# ---------------------------------------------------------------------------
+# I/O: Supabase
+# ---------------------------------------------------------------------------
+
+
+def fetch_papers(client: Any) -> list[dict[str, Any]]:
+    """Load every paper that has an embedding, paginated past the row cap.
+
+    Fetches `title`/`published_at`/`url` because the write-back upsert must
+    re-send those NOT NULL columns (see pipeline/embed.py), and `abstract`
+    because it feeds the keyword labelling.
+    """
+    papers: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        response = (
+            client.table("papers")
+            .select("id, title, abstract, published_at, url, embedding")
+            .not_.is_("embedding", "null")
+            .order("id", desc=False)
+            .range(offset, offset + FETCH_PAGE_SIZE - 1)
+            .execute()
+        )
+        page = response.data or []
+        papers.extend(page)
+        if len(page) < FETCH_PAGE_SIZE:
+            break
+        offset += FETCH_PAGE_SIZE
+    return papers
+
+
+def fetch_topics(client: Any) -> list[dict[str, Any]]:
+    """Load all existing topics (for centroid matching and slug reuse)."""
+    topics: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        response = (
+            client.table("topics")
+            .select(
+                "id, slug, name, description, centroid, paper_count, "
+                "trend_score, first_seen_at, last_computed_at, created_at"
+            )
+            .order("id", desc=False)
+            .range(offset, offset + FETCH_PAGE_SIZE - 1)
+            .execute()
+        )
+        page = response.data or []
+        topics.extend(page)
+        if len(page) < FETCH_PAGE_SIZE:
+            break
+        offset += FETCH_PAGE_SIZE
+    return topics
+
+
+def insert_topics(client: Any, rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Insert new topic rows; returns them (with generated `id`) as stored."""
+    if not rows:
+        return []
+    response = client.table("topics").insert(list(rows)).execute()
+    return response.data or []
+
+
+def update_topic(client: Any, topic_id: int, fields: Mapping[str, Any]) -> None:
+    """PATCH a topic — only the given columns change, the rest are preserved."""
+    client.table("topics").update(dict(fields)).eq("id", topic_id).execute()
+
+
+def write_paper_assignments(
+    client: Any, rows: Sequence[Mapping[str, Any]], batch_size: int = PAPER_WRITE_BATCH
+) -> int:
+    """Upsert papers with topic_id + map coordinates.
+
+    The payload re-sends the NOT NULL columns (title, published_at, url) but
+    deliberately omits `embedding`/`abstract`/etc. — an upsert only updates the
+    columns present, so Stage 2's vectors and the paper text are preserved.
+    """
+    written = 0
+    for chunk in chunked(list(rows), batch_size):
+        client.table("papers").upsert(chunk, on_conflict="id").execute()
+        written += len(chunk)
+    return written
+
+
+# ---------------------------------------------------------------------------
+# Preview plot
+# ---------------------------------------------------------------------------
+
+
+def save_scatter_plot(
+    coords: np.ndarray, labels: np.ndarray, path: str, n_topics: int
+) -> None:
+    """Render the 2-dim star-map preview to `path` (PNG).
+
+    Noise points are grey; each topic gets its own colour so you can eyeball
+    whether a cluster is tight or scattered. Headless-safe (Agg backend).
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    coords = np.asarray(coords, dtype=float)
+    labels = np.asarray(labels, dtype=int)
+    noise = labels == -1
+    topic_labels = sorted(set(labels[~noise].tolist()))
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+    if noise.any():
+        ax.scatter(
+            coords[noise, 0], coords[noise, 1],
+            s=6, c="#c4c4c4", linewidths=0, alpha=0.7, label="unclustered",
+        )
+    cmap = plt.get_cmap("tab20")
+    for i, label in enumerate(topic_labels):
+        mask = labels == label
+        ax.scatter(
+            coords[mask, 0], coords[mask, 1],
+            s=9, color=cmap(i % 20), linewidths=0, alpha=0.85,
+        )
+    ax.set_xlabel("map_x (UMAP 1)")
+    ax.set_ylabel("map_y (UMAP 2)")
+    ax.set_title(f"Constellate — star map ({n_topics} topics, grey = unclustered)")
+    ax.legend(markerscale=2, fontsize=8, loc="best")
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(destination, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("preview plot saved to %s", destination)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+
+def cluster_papers(
+    client: Any,
+    *,
+    min_cluster_size: int,
+    top_keywords: int,
+    match_threshold: float,
+    random_state: int,
+    plot_path: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Run the full Stage 3 pipeline. Returns a summary dict."""
+    import hdbscan
+    import umap
+
+    started = time.monotonic()
+    papers = fetch_papers(client)
+    n_papers = len(papers)
+    if n_papers < MIN_PAPERS:
+        logger.warning(
+            "only %d embedded papers (need >= %d) — nothing to cluster",
+            n_papers,
+            MIN_PAPERS,
+        )
+        return {"papers": n_papers, "clusters": 0, "noise": n_papers, "plotted": False}
+
+    # Keep only well-formed 384-dim vectors.
+    valid: list[dict[str, Any]] = []
+    vectors: list[list[float]] = []
+    for paper in papers:
+        vector = parse_vector(paper.get("embedding"))
+        if len(vector) != EMBEDDING_DIM:
+            logger.warning(
+                "paper %s has a %d-dim embedding (expected %d) — skipped",
+                paper["id"], len(vector), EMBEDDING_DIM,
+            )
+            continue
+        valid.append(paper)
+        vectors.append(vector)
+    papers = valid
+    n_papers = len(papers)
+    if n_papers < MIN_PAPERS:
+        logger.warning("only %d usable embeddings — nothing to cluster", n_papers)
+        return {"papers": n_papers, "clusters": 0, "noise": n_papers, "plotted": False}
+
+    matrix = np.asarray(vectors, dtype=np.float32)
+    logger.info("loaded %d embedded papers", n_papers)
+
+    existing_topics = fetch_topics(client)
+    existing_for_match = [
+        {"id": topic["id"], "centroid": parse_vector(topic.get("centroid"))}
+        for topic in existing_topics
+    ]
+    existing_slugs = {topic["slug"] for topic in existing_topics}
+
+    n_neighbors = max(2, min(UMAP_N_NEIGHBORS, n_papers - 1))
+
+    # (a) reduce to CLUSTER_DIM for HDBSCAN
+    logger.info("UMAP -> %d dims for clustering (random_state=%d)", CLUSTER_DIM, random_state)
+    embedding_10d = umap.UMAP(
+        n_components=CLUSTER_DIM,
+        n_neighbors=n_neighbors,
+        min_dist=UMAP_MIN_DIST,
+        metric=UMAP_METRIC,
+        random_state=random_state,
+    ).fit_transform(matrix)
+
+    # (b) HDBSCAN on the 10-dim output; -1 = noise (unclustered, stays on map)
+    clusterer = hdbscan.HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        metric="euclidean",
+        cluster_selection_method="eom",
+    )
+    labels = clusterer.fit_predict(embedding_10d)
+    labels = np.asarray(labels, dtype=int)
+
+    # (c) reduce to MAP_DIM for the star-map coordinates
+    logger.info("UMAP -> %d dims for map coordinates", MAP_DIM)
+    coords_2d = umap.UMAP(
+        n_components=MAP_DIM,
+        n_neighbors=n_neighbors,
+        min_dist=UMAP_MIN_DIST,
+        metric=UMAP_METRIC,
+        random_state=random_state,
+    ).fit_transform(matrix)
+
+    # --- group, centroid, label, match ------------------------------------
+    groups = group_by_label(labels.tolist())
+    ordered_labels = sorted(groups)
+    clusters: list[ClusterInfo] = []
+    for label in ordered_labels:
+        members = groups[label]
+        clusters.append(
+            ClusterInfo(
+                label=label,
+                members=members,
+                centroid=mean_vector([vectors[i] for i in members]),
+            )
+        )
+
+    # Keywords across all clusters at once (c-TF-IDF needs the global IDF).
+    cluster_documents = [
+        [f"{papers[i].get('title') or ''} {papers[i].get('abstract') or ''}".strip()
+         for i in cluster.members]
+        for cluster in clusters
+    ]
+    all_keywords = compute_cluster_keywords(cluster_documents, top_n=top_keywords)
+
+    matches = match_topics(
+        [cluster.centroid for cluster in clusters],
+        existing_for_match,
+        threshold=match_threshold,
+    )
+
+    taken_slugs = set(existing_slugs)
+    for position, cluster in enumerate(clusters):
+        cluster.keywords = all_keywords[position]
+        cluster.name = generate_topic_name(cluster.keywords)
+        cluster.slug = unique_slug(slugify(cluster.name), taken_slugs)
+        if position in matches:
+            cluster.topic_id = matches[position]
+            cluster.matched = True
+
+    n_noise = int((labels == -1).sum())
+    matched_ids = {c.topic_id for c in clusters if c.matched}
+
+    # --- preview plot (written in both modes so you can eyeball a dry run) --
+    save_scatter_plot(coords_2d, labels, plot_path, len(clusters))
+
+    report = format_preview(n_papers, clusters, n_noise, len(matches), plot_path, dry_run)
+
+    if dry_run:
+        logger.info("dry run complete\n%s", report)
+        return {
+            "papers": n_papers,
+            "clusters": len(clusters),
+            "noise": n_noise,
+            "matched": len(matches),
+            "plotted": True,
+            "dry_run": True,
+        }
+
+    # --- write topics -------------------------------------------------------
+    now = datetime.now(timezone.utc).isoformat()
+
+    new_clusters = [c for c in clusters if not c.matched]
+    if new_clusters:
+        insert_rows = [
+            {
+                "slug": cluster.slug,
+                "name": cluster.name,
+                "description": None,
+                "centroid": cluster.centroid,
+                "paper_count": len(cluster.members),
+                "trend_score": 0.0,
+                "first_seen_at": now,
+                "last_computed_at": now,
+                "created_at": now,
+            }
+            for cluster in new_clusters
+        ]
+        inserted = insert_topics(client, insert_rows)
+        id_by_slug = {row["slug"]: row["id"] for row in inserted}
+        for cluster in new_clusters:
+            cluster.topic_id = id_by_slug[cluster.slug]
+        logger.info("inserted %d new topics", len(new_clusters))
+
+    for cluster in clusters:
+        if cluster.matched:
+            # Only these columns change; slug/trend_score/first_seen_at/
+            # created_at/description are preserved by the PATCH.
+            update_topic(
+                client,
+                cluster.topic_id,
+                {
+                    "name": cluster.name,
+                    "centroid": cluster.centroid,
+                    "paper_count": len(cluster.members),
+                    "last_computed_at": now,
+                },
+            )
+    matched_count = sum(1 for c in clusters if c.matched)
+    if matched_count:
+        logger.info("updated %d matched topics", matched_count)
+
+    # Existing topics that matched no cluster this run hold no papers now.
+    orphans = [t for t in existing_topics if t["id"] not in matched_ids]
+    for topic in orphans:
+        update_topic(client, topic["id"], {"paper_count": 0, "last_computed_at": now})
+    if orphans:
+        logger.info("zeroed %d orphaned topics", len(orphans))
+
+    # --- write paper assignments + map coordinates --------------------------
+    label_to_position = {label: pos for pos, label in enumerate(ordered_labels)}
+    paper_rows: list[dict[str, Any]] = []
+    for index, paper in enumerate(papers):
+        label = int(labels[index])
+        topic_id: int | None = None
+        if label != -1:
+            topic_id = clusters[label_to_position[label]].topic_id
+        paper_rows.append(
+            {
+                "id": paper["id"],
+                "title": paper["title"],
+                "published_at": paper["published_at"],
+                "url": paper["url"],
+                "topic_id": topic_id,
+                "map_x": round(float(coords_2d[index][0]), MAP_DECIMALS),
+                "map_y": round(float(coords_2d[index][1]), MAP_DECIMALS),
+            }
+        )
+    written = write_paper_assignments(client, paper_rows)
+    logger.info("assigned topics + coordinates to %d papers", written)
+
+    elapsed = time.monotonic() - started
+    logger.info("cluster complete in %.1fs\n%s", elapsed, report)
+    return {
+        "papers": n_papers,
+        "clusters": len(clusters),
+        "noise": n_noise,
+        "matched": matched_count,
+        "new_topics": len(new_clusters),
+        "written": written,
+        "plotted": True,
+        "dry_run": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="constellate-cluster",
+        description="Cluster embedded papers into topics and place them on the map.",
+    )
+    parser.add_argument(
+        "--min-cluster-size",
+        type=int,
+        default=DEFAULT_MIN_CLUSTER_SIZE,
+        metavar="N",
+        help=f"smallest HDBSCAN cluster to keep (default: {DEFAULT_MIN_CLUSTER_SIZE})",
+    )
+    parser.add_argument(
+        "--top-keywords",
+        type=int,
+        default=DEFAULT_TOP_KEYWORDS,
+        metavar="N",
+        help=f"terms per auto-generated topic name (default: {DEFAULT_TOP_KEYWORDS})",
+    )
+    parser.add_argument(
+        "--match-threshold",
+        type=float,
+        default=DEFAULT_MATCH_THRESHOLD,
+        metavar="F",
+        help=(
+            "min cosine similarity to adopt an existing topic id "
+            f"(default: {DEFAULT_MATCH_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
+        "--random-state",
+        type=int,
+        default=RANDOM_STATE,
+        metavar="N",
+        help=f"UMAP seed for reproducible results (default: {RANDOM_STATE})",
+    )
+    parser.add_argument(
+        "--plot",
+        default=DEFAULT_PLOT_PATH,
+        metavar="PATH",
+        help=f"where to save the preview PNG (default: {DEFAULT_PLOT_PATH})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="compute and report + save the preview, but write nothing to the database",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="logging verbosity (default: INFO)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    load_dotenv()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    if args.min_cluster_size < 2:
+        logger.error("--min-cluster-size must be >= 2")
+        return 1
+    if args.top_keywords < 1:
+        logger.error("--top-keywords must be >= 1")
+        return 1
+    if not 0.0 <= args.match_threshold <= 1.0:
+        logger.error("--match-threshold must be between 0 and 1")
+        return 1
+
+    try:
+        client = create_supabase_client()
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        return 1
+
+    logger.info(
+        "Constellate cluster | min_cluster_size=%d top_keywords=%d "
+        "match_threshold=%s random_state=%d dry_run=%s",
+        args.min_cluster_size, args.top_keywords, args.match_threshold,
+        args.random_state, args.dry_run,
+    )
+
+    try:
+        cluster_papers(
+            client,
+            min_cluster_size=args.min_cluster_size,
+            top_keywords=args.top_keywords,
+            match_threshold=args.match_threshold,
+            random_state=args.random_state,
+            plot_path=args.plot,
+            dry_run=args.dry_run,
+        )
+    except Exception:
+        logger.exception("clustering run failed")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
