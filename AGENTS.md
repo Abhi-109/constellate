@@ -40,6 +40,7 @@ constellate/
 ├── pipeline/              # Python 3.11 pipeline
 │   ├── ingest.py          # Stage 1: fetch + dedupe + upsert arXiv papers
 │   ├── embed.py           # Stage 2: vectorise title+abstract into pgvector
+│   ├── cluster.py         # Stage 3: UMAP + HDBSCAN → topics + map coords
 │   └── tests/             # pytest tests (no network, no DB)
 ├── web/                   # Next.js frontend (Stage 5)
 ├── docs/                  # PRD, architecture, data schema
@@ -85,7 +86,7 @@ constellate/
 | 0 | Setup and docs | Folders, README, PRD, architecture, schema, config | ✅ complete |
 | 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ✅ complete |
 | 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ✅ complete |
-| 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ⬜ not started |
+| 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ✅ complete |
 | 4 | Trends | Score constellations over time, trending topics | ⬜ not started |
 | 5 | Map UI | Next.js interactive star-map on Vercel | ⬜ not started |
 | 6 | Digest + Telegram | Weekly LLM digest via Gemini/Groq → Telegram | ⬜ not started |
@@ -95,7 +96,7 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 2 — complete. Stage 3 — not started (waiting for the user's go-ahead).**
+**Stage 3 — complete. Stage 4 — not started (waiting for the user's go-ahead).**
 
 Done:
 
@@ -130,18 +131,53 @@ Done:
   - **Verified live:** full backfill against the real DB → **3423/3423 papers
     embedded, 0 pending, samples all dim=384** (resumable — continued cleanly
     after a mid-run server restart)
+- **Stage 3 — Cluster** (`pipeline/cluster.py`)
+  - Loads every embedded paper (paginated past PostgREST's 1000-row cap),
+    parses the `vector` column PostgREST returns as a string
+  - **UMAP twice with `random_state=42`** (reproducible): →10 dims for
+    clustering, →2 dims for `map_x`/`map_y`; `metric="cosine"` to match how
+    embeddings are compared elsewhere
+  - **HDBSCAN** on the 10-dim output; label `-1` = noise → "unclustered",
+    keeps map coordinates but `topic_id = NULL`
+  - **Stable topic IDs:** new cluster centroids are matched to existing topics
+    by cosine similarity (greedy, each topic used once, default threshold 0.6),
+    so a topic keeps its `id` week to week; unmatched clusters become new
+    topics, orphaned topics get `paper_count = 0`
+  - **Labels:** c-TF-IDF (class-based TF-IDF, `sublinear_tf`) over titles +
+    abstracts → top 3–4 terms; `generate_topic_name()` is the **LLM naming
+    hook** for Stage 4/6 (keep the `(terms) -> str` signature)
+  - **Schema migration:** `papers.map_x` / `papers.map_y` (`double precision`)
+    added to `schema.sql` as `add column if not exists` (table-level GRANTs
+    already cover new columns — no grant re-run needed)
+  - **Safe writes (proven live):** papers are upserted with only
+    `title`/`published_at`/`url` + `topic_id`/`map_x`/`map_y`; PostgREST
+    updates only the columns present, so `embedding`/`abstract`/`authors` are
+    preserved (verified: embedding byte-identical after an omitting upsert)
+  - `--dry-run` prints clusters, sizes, noise % and per-cluster keywords and
+    saves `docs/assets/cluster_preview.png`, writing nothing to the database
+  - Weekly workflow (`weekly_cluster.yml`, Mon 05:00 UTC + dispatch): tests →
+    embed → cluster, with `min_cluster_size` / `top_keywords` / `dry_run` inputs
+  - **Verified live (dry-run):** 3423 papers → **28 clusters, 40.5% noise**
+    (min 17 / median 42 / max 302 papers), keywords sensible (e.g. "molecular,
+    crystal, protein", "road, lane, vehicle, lidar"), preview PNG rendered,
+    exit code 0
 - **Housekeeping:** commits pushed to `origin/main` with GitHub noreply emails
   (after GH007 blocked the push); real credentials live only in git-ignored
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 43 passing (22 ingest + 21 embed), no network/DB in tests.
+**Test suite:** 73 passing (22 ingest + 21 embed + 30 cluster), no network/DB
+in tests.
 
-**Outstanding manual step:**
+**Outstanding manual steps:**
 
 1. GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
    (repo → Settings → Secrets and variables → Actions) — without them the
-   scheduled Action fails at 04:20 UTC. Everything else (project, schema,
-   GRANTs, local `.env`, full embed backfill) is done.
+   scheduled Actions fail. (Project, schema, GRANTs, local `.env`, full embed
+   backfill are done.)
+2. **Re-run `supabase/schema.sql` in the Supabase SQL editor** (or just its two
+   `alter table papers add column if not exists map_x/map_y` lines) to add the
+   Stage 3 map columns. Required before `python -m pipeline.cluster` can write;
+   the `--dry-run` works without them.
 
-**Next:** Stage 3 (Cluster — UMAP + HDBSCAN) — blocked on the user's explicit go-ahead.
+**Next:** Stage 4 (Trends) — blocked on the user's explicit go-ahead.
