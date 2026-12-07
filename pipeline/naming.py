@@ -59,11 +59,12 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 MODEL_ENV_VAR = "GEMINI_MODEL"
 API_KEY_ENV_VAR = "GEMINI_API_KEY"
 REQUEST_TIMEOUT_SECONDS = 30.0
-# Free tier allows 15 requests/minute; ~4 s between calls stays under it.
-CALL_DELAY_SECONDS = 4.5
-MAX_ATTEMPTS = 5
+# Free tier allows 15 requests/minute; ~8 s between calls leaves headroom.
+# The lite model returns sporadic 503s under load, so retries are generous.
+CALL_DELAY_SECONDS = 8.0
+MAX_ATTEMPTS = 8
 RETRY_BASE_SECONDS = 15.0
-RETRY_MAX_SECONDS = 120.0
+RETRY_MAX_SECONDS = 60.0
 
 # --- Naming -----------------------------------------------------------------
 SAMPLE_TITLES = 10
