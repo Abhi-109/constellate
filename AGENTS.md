@@ -22,7 +22,9 @@ interactive star-map. An LLM sends a weekly digest matched to your interests.
 | Database | Supabase (Postgres + pgvector) | Free tier, vector search built in |
 | Embeddings (Stage 2) | fastembed + `BAAI/bge-small-en-v1.5` (384-dim, ONNX) | No PyTorch, fast CPU inference, free |
 | Clustering (Stage 3) | UMAP + HDBSCAN | Density-based, no k needed, handles noise |
-| Trends (Stage 4) | SQL + Python scoring | Cheap, fully free |
+| Trends (Stage 4) | SQL (`psycopg`) + Python scoring | Cheap, fully free |
+| LLM topic names (Stage 4) | Gemini free API via plain `httpx` | No SDK dependency; free tier |
+| Migrations (Stage 4) | `psycopg` + idempotent `schema.sql` | One transaction, no manual SQL editor |
 | Frontend (Stage 5) | Next.js on Vercel | Free tier, React ecosystem |
 | LLM (Stage 6) | Gemini **or** Groq free API | Free tiers only |
 | Delivery (Stage 6) | Telegram Bot API | Free |
@@ -41,12 +43,16 @@ constellate/
 │   ├── ingest.py          # Stage 1: fetch + dedupe + upsert arXiv papers
 │   ├── embed.py           # Stage 2: vectorise title+abstract into pgvector
 │   ├── cluster.py         # Stage 3: UMAP + HDBSCAN → topics + map coords
+│   ├── trends.py          # Stage 4: weekly counts + trend score/label
+│   ├── naming.py          # Stage 4: Gemini topic names (cached)
+│   ├── migrate.py         # applies supabase/schema.sql (psycopg, 1 txn)
+│   ├── db.py              # SUPABASE_DB_URL → psycopg connection
 │   └── tests/             # pytest tests (no network, no DB)
 ├── web/                   # Next.js frontend (Stage 5)
 ├── docs/                  # PRD, architecture, data schema
 ├── supabase/
-│   └── schema.sql         # full DB schema, idempotent, run in SQL editor
-└── .github/workflows/     # GitHub Actions (daily ingest, etc.)
+│   └── schema.sql         # full DB schema, idempotent, applied by migrate.py
+└── .github/workflows/     # daily ingest, weekly cluster/trends/naming, migrate
 ```
 
 ## Coding conventions
@@ -87,7 +93,7 @@ constellate/
 | 1 | Ingest | `pipeline/ingest.py`, tests, daily GitHub Action | ✅ complete |
 | 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ✅ complete |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ✅ complete |
-| 4 | Trends | Score constellations over time, trending topics | ⬜ not started |
+| 4 | Trends + LLM names | Weekly trend scores, Gemini topic names, auto migrations | ✅ complete |
 | 5 | Map UI | Next.js interactive star-map on Vercel | ⬜ not started |
 | 6 | Digest + Telegram | Weekly LLM digest via Gemini/Groq → Telegram | ⬜ not started |
 | 7 | Polish and deploy | Docs, README polish, end-to-end deploy check | ⬜ not started |
@@ -96,7 +102,7 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 3 — complete. Stage 4 — not started (waiting for the user's go-ahead).**
+**Stage 4 — complete. Stage 5 — not started (waiting for the user's go-ahead).**
 
 Done:
 
@@ -174,8 +180,8 @@ Done:
     so a topic keeps its `id` week to week; unmatched clusters become new
     topics, orphaned topics get `paper_count = 0`
   - **Labels:** c-TF-IDF (class-based TF-IDF, `sublinear_tf`) over titles +
-    abstracts → top 3–4 terms; `generate_topic_name()` is the **LLM naming
-    hook** for Stage 4/6 (keep the `(terms) -> str` signature)
+    abstracts → top 3–4 terms, stored in `topics.keywords`; Stage 4's
+    `pipeline/naming.py` replaces the displayed name with a Gemini name
   - **Schema migration:** `papers.map_x` / `papers.map_y` (`double precision`)
     added to `schema.sql` as `add column if not exists` (table-level GRANTs
     already cover new columns — no grant re-run needed)
@@ -199,48 +205,78 @@ Done:
     (`DEFAULT_MIN_TERM_PAPERS`), so one-paper acronyms no longer name topics;
     tiny clusters fall back to their unfiltered ranking.
   - Weekly workflow (`weekly_cluster.yml`, Mon 05:00 UTC + dispatch): tests →
-    embed → cluster, with `min_cluster_size` / `min_samples` / `top_keywords` /
-    `dry_run` inputs
+    migrate → embed → cluster → trends → naming, with `min_cluster_size` /
+    `min_samples` / `top_keywords` / `dry_run` / `skip_llm` inputs
   - **Verified live (dry-run):** 3423 papers → **28 clusters, 40.5% noise**
     (min 17 / median 42 / max 302 papers), keywords sensible (e.g. "molecular,
     crystal, protein", "road, lane, vehicle, lidar"), preview PNG rendered,
     exit code 0
+- **Stage 4 — Migrations, trends, LLM names**
+  - **Automatic migrations:** `pipeline/migrate.py` applies `supabase/schema.sql`
+    over `SUPABASE_DB_URL` (Session pooler) with `psycopg`, in **one
+    transaction**; a statement-level scanner respects `$$` function bodies and
+    quoted semicolons; `drop table` / `truncate` / unconditional `delete` are
+    rejected before execution; the URL is never logged. `--dry-run` parses and
+    safety-checks without connecting. Steps added at the start of
+    `daily_ingest.yml` and `weekly_cluster.yml`, plus a manual-only
+    `migrate.yml`. No more asking the user to run SQL.
+  - **`psycopg[binary]`** added (approved); Gemini is called with plain
+    `httpx`, no SDK.
+  - **Trends (`pipeline/trends.py`):** `topic_weekly (topic_id, week_start,
+    paper_count)` + `topics.trend_label`; `trend_score` is now nullable.
+    Weeks are Monday 00:00 UTC. Partial weeks are excluded, never a drop: the
+    first week unless the corpus starts exactly on a Monday, and the latest
+    week unless it has fully elapsed **and** the corpus reaches that week's
+    Sunday. Score = `(latest + 5) / (mean(earlier) + 5) - 1`; labels at
+    ±0.25; `MIN_TREND_PAPERS = 20` topics get NULL score / "too small".
+    `--dry-run` prints top 10 rising/fading with weekly counts and the
+    too-small count.
+  - **Naming (`pipeline/naming.py`):** Gemini REST (`GEMINI_MODEL`, default
+    `gemini-2.0-flash`) from keywords + ~10 recent titles + parent name;
+    JSON name (2–5 words) + one-sentence description stored in
+    `topics.name` / `topics.description`, keyword label kept in
+    `topics.keywords`. Distinct sibling names requested; mixed-bag topics get
+    honest general names. Cache: `keywords_hash` skips unchanged lists, and a
+    new hash only triggers a call when keyword Jaccard overlap is < 0.5;
+    `--skip-llm` refreshes keywords without API calls. 4.5 s between calls,
+    exponential backoff on 429 (honours `Retry-After`); missing key, failure
+    or invalid JSON keeps the keyword label. Sibling names with difflib ratio
+    ≥ 0.8 are printed.
+  - `cluster.py` now writes `keywords` / `keywords_hash` / `name_source` and
+    **never overwrites an LLM name** on later runs.
+  - Weekly workflow runs tests → migrate → embed → cluster → trends → naming
+    with `GEMINI_API_KEY` / `SUPABASE_DB_URL` passed from secrets.
 - **Housekeeping:** commits pushed to `origin/main` with GitHub noreply emails
   (after GH007 blocked the push); real credentials live only in git-ignored
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 135 passing (67 ingest + 21 embed + 47 cluster), no network/DB
-in tests. The split tests use synthetic blobs; because HDBSCAN with
+**Test suite:** 195 passing (67 ingest + 21 embed + 47 cluster + 20 trends +
+26 naming + 14 migrate), no network/DB in tests (Gemini and psycopg are
+mocked). The split tests use synthetic blobs; because HDBSCAN with
 `min_samples=3` shatters almost any blob, the "single blob does not split" case
 stubs the clusterer instead of relying on a lucky dataset.
 
 **Outstanding manual steps:**
 
-1. GitHub Secrets `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
-   (repo → Settings → Secrets and variables → Actions) — without them the
-   scheduled Actions fail. (Project, schema, GRANTs, local `.env`, full embed
-   backfill are done.)
-2. ~~Re-run `supabase/schema.sql` for the `map_x`/`map_y` columns~~ — **done**;
-   both columns verified present, so `pipeline.cluster` can write.
-3. **Run `supabase/schema.sql` again for `topics.parent_topic_id`** (or just
-   its `alter table topics add column if not exists parent_topic_id ...` and
-   index lines). Required before a real (non-`--dry-run`) clustering run can
-   write split children; dry runs work without it.
+1. GitHub Secrets `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+   `SUPABASE_DB_URL` and `GEMINI_API_KEY` (repo → Settings → Secrets and
+   variables → Actions) — without them the scheduled Actions fail.
+2. Nothing else: `topics.parent_topic_id` and the Stage 4 columns/table are
+   applied by `python -m pipeline.migrate` (run automatically by the workflows).
 
 **Stage 3 tuning (live):** `--min-samples` / `--umap-neighbors` flags added.
 On 12,555 papers, `min_cluster_size=15 min_samples=3` gave **160 clusters,
-35.7% noise** (vs 43.8% at the old HDBSCAN default) and was written to the DB:
-160 rows in `topics`, 8,069 papers with `topic_id`, 12,555 with `map_x`.
-`weekly_cluster.yml` now defaults to `min_cluster_size=15 min_samples=3`.
-Preview PNGs for every sweep live in `docs/assets/cluster_preview*.png`.
+35.7% noise** before the split. `weekly_cluster.yml` defaults to
+`min_cluster_size=15 min_samples=3`. Preview PNGs live in
+`docs/assets/cluster_preview*.png`.
 
-**Second-level split (dry-run only so far):** with `--split-threshold 250` the
-same settings split the two largest topics — 561 papers → 18 children (127
-noise left on the parent) and 395 → 11 children (117 noise) — for **189 topics,
-35.7% noise, max topic 218**. `min_samples=3` is permissive enough that big
-topics fragment into many small (10–100 paper) children; raise `min_samples`
-if that is too fine-grained. The split has **not** been written to the DB: the
-`topics.parent_topic_id` migration below must be applied first.
+**Second-level split (written to the DB):** `--split-threshold 250` split the
+two largest topics — 561 papers → 18 children (127 noise left on the parent)
+and 395 → 11 children (117 noise) — for **189 topics, 35.7% noise, max topic
+218**; 29 child rows carry `parent_topic_id`. `min_samples=3` is permissive
+enough that big topics fragment into many small (10–100 paper) children; raise
+`min_samples` if that is too fine-grained. Both split parents matched their
+existing rows, so only the 29 children were inserted.
 
-**Next:** Stage 4 (Trends) — blocked on the user's explicit go-ahead.
+**Next:** Stage 5 (Map UI) — blocked on the user's explicit go-ahead.

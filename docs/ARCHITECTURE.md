@@ -32,8 +32,8 @@ flowchart TD
     LLM -->|"digest markdown"| TG
 ```
 
-Stage 0 (this document, schema, config) feeds everything; Stages 0–3 are built
-and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
+Stage 0 (this document, schema, config) feeds everything; Stages 0–4 are built
+and verified, stages 5–7 are not — see the status table in `AGENTS.md`.
 
 ## Components
 
@@ -42,7 +42,9 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
 | `pipeline/ingest.py` | GitHub Actions / local | daily cron, manual | `papers` |
 | `pipeline/embed.py` (Stage 2) | GitHub Actions / local | after ingest | `papers.embedding` |
 | `pipeline/cluster.py` (Stage 3) | GitHub Actions / local | weekly after embed | `topics`, `papers.topic_id`, `papers.map_x/map_y` |
-| `pipeline/trends.py` (Stage 4) | GitHub Actions / local | after cluster | `topics.trend_score` |
+| `pipeline/migrate.py` | GitHub Actions / local | before each pipeline run | applies `supabase/schema.sql` |
+| `pipeline/trends.py` (Stage 4) | GitHub Actions / local | after cluster | `topics.trend_score`, `topics.trend_label`, `topic_weekly` |
+| `pipeline/naming.py` (Stage 4) | GitHub Actions / local | after trends | `topics.name`, `description`, `keywords`, `keywords_hash` |
 | `web/` (Stage 5) | Vercel | on push | none (read-only) |
 | `pipeline/digest.py` (Stage 6) | GitHub Actions | weekly cron | none (Telegram out) |
 
@@ -107,6 +109,20 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
   chunks still run; the run then exits non-zero listing the failed days, so
   GitHub Actions marks it failed and a re-run with `--since`/`--until` repairs
   exactly those days.
+- **Migrations:** `pipeline/migrate.py` applies `supabase/schema.sql` in one
+  transaction over `SUPABASE_DB_URL` (Session pooler). The schema is additive
+  and idempotent, so the file itself is the migration; destructive statements
+  are rejected by the script before anything executes.
+- **Trends over complete weeks only:** papers are bucketed into Monday–Sunday
+  UTC weeks. The first week is partial unless the corpus starts on a Monday,
+  and the latest week is partial if it has not elapsed or the corpus stops
+  before its Sunday — partial weeks are excluded rather than counted as a drop.
+  The score is `(latest + 5) / (mean(earlier) + 5) - 1`; topics under 20 papers
+  are labelled `too small` instead of scored.
+- **LLM naming is optional and cached:** Gemini is called only for topics with
+  no LLM name or substantially changed keywords, with a delay between calls and
+  exponential backoff on 429. A missing key, failed call or invalid JSON keeps
+  the keyword label — naming never fails the pipeline.
 - **No secrets in code:** everything comes from env vars / GitHub Secrets.
 
 ## Security

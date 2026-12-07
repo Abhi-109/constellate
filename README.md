@@ -112,9 +112,20 @@ python -m pipeline.ingest --since 2026-11-08 --until 2026-11-30
 python -m pipeline.embed              # up to 500 pending (daily)
 python -m pipeline.embed --backfill   # one-off: everything pending
 
+# apply the database schema (idempotent; one transaction)
+python -m pipeline.migrate
+
 # cluster embedded papers into topics (Stage 3)
 python -m pipeline.cluster --dry-run  # report + preview PNG, no DB writes
 python -m pipeline.cluster            # cluster and write topics + map coords
+
+# score trends over complete weeks (Stage 4)
+python -m pipeline.trends --dry-run   # top rising/fading, no DB writes
+python -m pipeline.trends
+
+# name topics with Gemini (Stage 4; cached, optional)
+python -m pipeline.naming --dry-run
+python -m pipeline.naming             # --skip-llm keeps keyword labels
 ```
 
 Ingest/embed log counts (`fetched`, `inserted`, `skipped`, `pending`). Ingest
@@ -133,8 +144,9 @@ saves a scatter preview to [`docs/assets/cluster_preview.png`](docs/assets/clust
 python -m pytest -q
 ```
 
-Tests cover parsing, window filtering and dedupe. They never touch the network
-or the database.
+Tests cover parsing, window filtering, dedupe, clustering, trend maths,
+migrations and naming (with Gemini mocked). They never touch the network or the
+database.
 
 ## Project structure
 
@@ -147,6 +159,11 @@ constellate/
 ├── LICENSE                   # MIT
 ├── pipeline/                 # Python 3.11 pipeline
 │   ├── ingest.py             # Stage 1: arXiv ingest
+│   ├── embed.py              # Stage 2: fastembed vectors
+│   ├── cluster.py            # Stage 3: UMAP + HDBSCAN topics
+│   ├── trends.py             # Stage 4: weekly trend scores
+│   ├── naming.py             # Stage 4: Gemini topic names
+│   ├── migrate.py            # applies supabase/schema.sql
 │   └── tests/
 ├── web/                      # Next.js frontend (Stage 5)
 ├── docs/                     # PRD, architecture, data schema, README assets
@@ -162,9 +179,9 @@ constellate/
 |---|---|---|
 | 0 | Setup and docs | ✅ |
 | 1 | Ingest | ✅ |
-| 2 | Embed | ⬜ |
-| 3 | Cluster (UMAP + HDBSCAN) | ⬜ |
-| 4 | Trends | ⬜ |
+| 2 | Embed | ✅ |
+| 3 | Cluster (UMAP + HDBSCAN) | ✅ |
+| 4 | Trends + LLM topic names | ✅ |
 | 5 | Map UI | ⬜ |
 | 6 | Digest + Telegram | ⬜ |
 | 7 | Polish and deploy | ⬜ |

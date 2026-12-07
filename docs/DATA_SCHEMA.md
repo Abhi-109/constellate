@@ -78,11 +78,15 @@ One row per constellation (cluster). Written by Stage 3, scored by Stage 4.
 |---|---|---|
 | `id` | `bigint` identity PK | |
 | `slug` | `text` unique | URL-safe, e.g. `diffusion-models` |
-| `name` | `text` not null | Human label, e.g. "Diffusion Models" |
-| `description` | `text` | Short LLM-written summary of the cluster |
+| `name` | `text` not null | Short name: the LLM name once Stage 4 has run, otherwise the keyword label |
+| `description` | `text` | One-sentence LLM description of the cluster |
+| `keywords` | `text[]` | The c-TF-IDF keyword label the name was derived from (never overwritten by naming) |
+| `keywords_hash` | `text` | SHA-256 of `keywords`; lets naming skip unchanged topics |
+| `name_source` | `text` not null | `llm` or `keywords` — cluster never overwrites an LLM name |
 | `centroid` | `vector(384)` | Mean embedding of member papers |
 | `paper_count` | `int` | Member papers |
-| `trend_score` | `double precision` | Stage 4 momentum score (higher = hotter) |
+| `trend_score` | `double precision` nullable | Stage 4 momentum score; NULL for a topic below `MIN_TREND_PAPERS` (see below) |
+| `trend_label` | `text` | `rising`, `stable`, `fading` or `too small` (Stage 4) |
 | `first_seen_at` | `timestamptz` | When the cluster first appeared |
 | `last_computed_at` | `timestamptz` | Last time count/score were refreshed |
 | `created_at` | `timestamptz` | |
@@ -90,6 +94,54 @@ One row per constellation (cluster). Written by Stage 3, scored by Stage 4.
 
 Indexes: B-tree on `trend_score` (map ordering) and on `parent_topic_id`
 (grouping sub-topics on the map), unique on `slug`.
+
+### Trend score (Stage 4)
+
+`pipeline/trends.py` buckets every clustered paper into ISO weeks starting
+Monday 00:00 UTC (`papers.published_at`), then compares the latest **complete**
+week with the average of the earlier complete weeks:
+
+```
+prior  = mean(weekly counts of the earlier complete weeks)
+latest = count in the latest complete week
+score  = (latest + 5) / (prior + 5) - 1
+```
+
+The pseudo-count (5) smooths both sides, so a 1 → 3 paper move is +0.33 rather
+than +2.0, while a genuine 40 → 60 rise still stands out. Labels: `rising` at
+score ≥ +0.25, `fading` at ≤ −0.25, otherwise `stable`. A topic with fewer than
+**20** papers in the complete window is not scored at all: `trend_score` is
+NULL and `trend_label` is `too small`.
+
+**Partial weeks are excluded, never treated as a drop.** The first week is
+partial unless the corpus starts exactly on a Monday; the latest week is
+partial when it has not fully elapsed, or when the corpus stops before that
+week's Sunday (ingest lag, a break). A trailing week cut off on Wednesday would
+otherwise make every topic look like it was fading.
+
+### Naming (Stage 4)
+
+`pipeline/naming.py` sends the keyword label, ~10 recent paper titles and (for
+split children) the parent topic's name to Gemini, and stores a 2–5 word name
+plus a one-sentence description. The keyword label moves to `keywords`, so a
+failed call, a missing API key or invalid JSON simply leaves the keyword label
+in `name`. A topic is only re-sent when it has no LLM name yet or its keywords
+changed a lot (Jaccard overlap below 0.5); `keywords_hash` short-circuits
+unchanged lists, so a weekly re-run does not re-call the API for every topic.
+
+### `topic_weekly`
+
+Per-topic paper counts per week, written by Stage 4 for sparklines and the
+star-map's trend filters.
+
+| Column | Type | Notes |
+|---|---|---|
+| `topic_id` | `bigint` FK → `topics`, PK part | Deleted with its topic (`on delete cascade`) |
+| `week_start` | `date`, PK part | Monday 00:00 UTC |
+| `paper_count` | `int` | Papers in that topic published that week |
+
+Primary key `(topic_id, week_start)`; index on `week_start desc`. Rows for
+weeks outside the current complete window are removed on every trends run.
 
 A topic with more than `--split-threshold` papers (default 250) is re-clustered
 on its own embeddings; if that finds two or more sub-clusters they become child
@@ -117,9 +169,16 @@ Unique on `user_id` — one interests row per user.
 
 Nothing else is created now; these columns/tables are deliberately deferred:
 
-- Stage 4 may add `topics.trend_history jsonb` if a simple `trend_score` proves
-  insufficient (will be an additive migration).
 - Stage 6 may add `digests` (sent digest archive) — additive, not required for v1.
+
+## Migrations
+
+`python -m pipeline.migrate` applies `supabase/schema.sql` with `psycopg` over
+`SUPABASE_DB_URL`, in a single transaction. The file is idempotent, so applying
+it is also the migration: a new `add column if not exists` lands by re-running
+the script. The daily and weekly workflows run it before their own steps, and
+`.github/workflows/migrate.yml` applies it on demand. Destructive statements
+(`drop table`, `truncate`, unconditional `delete`) are rejected by the script.
 
 ## Useful queries
 
