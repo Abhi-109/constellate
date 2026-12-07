@@ -30,6 +30,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_llm:
+        description: "Skip Gemini topic naming (keep keyword labels)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -79,3 +84,17 @@ jobs:
           --min-samples "${{ github.event.inputs.min_samples || '3' }}"
           --top-keywords "${{ github.event.inputs.top_keywords || '4' }}"
           ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}
+
+      # Stage 4: score weekly trends over complete weeks.
+      - name: Score topic trends
+        run: >-
+          python -m pipeline.trends
+          ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}
+
+      # Stage 4: Gemini names for new or substantially renamed topics.
+      # Cached topics are not re-sent; a missing key keeps keyword labels.
+      - name: Name topics with Gemini
+        run: >-
+          python -m pipeline.naming
+          ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}
+          ${{ github.event.inputs.skip_llm == 'true' && '--skip-llm' || '' }}

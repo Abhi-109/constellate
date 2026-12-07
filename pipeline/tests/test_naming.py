@@ -1,0 +1,301 @@
+"""Tests for pipeline/naming.py — Gemini and the database are mocked."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from pipeline import naming
+
+
+class FakeResponse:
+    def __init__(self, status_code: int = 200, payload=None, headers=None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self):
+        return self._payload
+
+
+class FakeClient:
+    """Returns queued responses and records the requests made."""
+
+    def __init__(self, responses) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": headers, "json": json})
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def close(self) -> None:
+        pass
+
+
+def gemini_payload(name: str = "Crystal Structure Prediction", description: str = "Predicting crystals with ML."):
+    return {
+        "candidates": [
+            {"content": {"parts": [{"text": json.dumps({"name": name, "description": description})}]}}
+        ]
+    }
+
+
+# --- Pure helpers ----------------------------------------------------------
+
+
+def test_keywords_hash_is_order_and_case_insensitive() -> None:
+    assert naming.keywords_hash(["A", "b"]) == naming.keywords_hash(["b", "a"])
+    assert naming.keywords_hash(["a"]) != naming.keywords_hash(["a", "b"])
+
+
+def test_keyword_overlap_jaccard() -> None:
+    assert naming.keyword_overlap(["a", "b"], ["b", "a"]) == 1.0
+    assert naming.keyword_overlap(["a", "b"], ["b", "c"]) == pytest.approx(1 / 3)
+    assert naming.keyword_overlap(["a"], ["b"]) == 0.0
+
+
+def test_topic_keywords_falls_back_to_legacy_name() -> None:
+    topic = {"name": "ehr, icu, medication, sepsis", "keywords": None}
+    assert naming.topic_keywords(topic) == ["ehr", "icu", "medication", "sepsis"]
+
+
+def test_build_prompt_includes_context_and_sibling_rule() -> None:
+    prompt = naming.build_prompt(
+        ["crystal", "protein"], ["A title", "B title"], "Materials Science"
+    )
+    assert "crystal, protein" in prompt
+    assert "- A title" in prompt
+    assert "Materials Science" in prompt
+    assert "distinct from its siblings" in prompt
+    assert "mixed bag" in prompt
+    assert '"name"' in prompt
+
+
+def test_parse_name_response_reads_json() -> None:
+    text = '{"name": "Crystal Structure Prediction", "description": "Predicting crystals."}'
+    assert naming.parse_name_response(text) == (
+        "Crystal Structure Prediction",
+        "Predicting crystals.",
+    )
+
+
+def test_parse_name_response_tolerates_code_fences_and_prose() -> None:
+    text = 'Here you go:\n```json\n{"name": "Agent Safety", "description": "LLM agent risks."}\n```'
+    assert naming.parse_name_response(text) == ("Agent Safety", "LLM agent risks.")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no json here",
+        '{"name": "only a name"}',
+        '{"description": "only a description"}',
+        '{"name": "", "description": "x"}',
+        "[1, 2, 3]",
+    ],
+)
+def test_parse_name_response_rejects_invalid_payloads(text: str) -> None:
+    with pytest.raises(ValueError):
+        naming.parse_name_response(text)
+
+
+# --- Cache decisions -------------------------------------------------------
+
+
+def test_needs_naming_without_llm_name() -> None:
+    topic = {"name": "a, b", "name_source": "keywords", "keywords": ["a", "b"]}
+    assert naming.needs_naming(topic, ["a", "b"]) is True
+
+
+def test_needs_naming_skips_unchanged_keywords() -> None:
+    keywords = ["crystal", "protein", "molecules"]
+    topic = {
+        "name_source": "llm",
+        "keywords": keywords,
+        "keywords_hash": naming.keywords_hash(keywords),
+    }
+    assert naming.needs_naming(topic, keywords) is False
+
+
+def test_needs_naming_skips_small_keyword_drift() -> None:
+    old = ["crystal", "protein", "molecules", "interatomic"]
+    new = ["crystal", "protein", "molecules", "lattice"]  # overlap 3/5 = 0.6
+    topic = {
+        "name_source": "llm",
+        "keywords": old,
+        "keywords_hash": naming.keywords_hash(old),
+    }
+    assert naming.needs_naming(topic, new) is False
+
+
+def test_needs_naming_true_when_keywords_change_a_lot() -> None:
+    old = ["crystal", "protein", "molecules"]
+    new = ["agents", "tool", "sandbox"]
+    topic = {
+        "name_source": "llm",
+        "keywords": old,
+        "keywords_hash": naming.keywords_hash(old),
+    }
+    assert naming.needs_naming(topic, new) is True
+
+
+# --- plan_names ------------------------------------------------------------
+
+
+def make_topic(**overrides):
+    topic = {
+        "id": 1,
+        "name": "crystal, protein",
+        "keywords": ["crystal", "protein"],
+        "keywords_hash": None,
+        "name_source": "keywords",
+        "parent_topic_id": None,
+        "parent_name": None,
+        "sample_titles": ["Paper one"],
+    }
+    topic.update(overrides)
+    return topic
+
+
+def test_plan_names_calls_only_uncached_topics() -> None:
+    keywords = ["crystal", "protein"]
+    cached = make_topic(
+        id=2,
+        name_source="llm",
+        keywords=keywords,
+        keywords_hash=naming.keywords_hash(keywords),
+    )
+    calls: list[int] = []
+
+    def namer(topic, terms):
+        calls.append(topic["id"])
+        return "Crystal Structure Prediction", "Predicting crystals."
+
+    plan = naming.plan_names([make_topic(), cached], namer, delay=0)
+    assert calls == [1]
+    assert plan.called == 1
+    assert plan.skipped_cached == 1
+    names = {u["id"]: u.get("name") for u in plan.updates}
+    assert names[1] == "Crystal Structure Prediction"
+    assert 2 not in names  # cached topics write nothing
+
+
+def test_plan_names_falls_back_when_the_call_fails() -> None:
+    def namer(topic, terms):
+        raise RuntimeError("Gemini returned HTTP 500")
+
+    plan = naming.plan_names([make_topic()], namer, delay=0)
+    assert plan.called == 0
+    assert len(plan.failures) == 1
+    update = plan.updates[0]
+    assert "name" not in update          # keyword label kept
+    assert update["keywords"] == ["crystal", "protein"]
+
+
+def test_plan_names_falls_back_on_invalid_json_from_namer() -> None:
+    def namer(topic, terms):
+        return naming.parse_name_response("not json")
+
+    plan = naming.plan_names([make_topic()], namer, delay=0)
+    assert plan.called == 0
+    assert plan.failures[0][0] == 1
+
+
+def test_plan_names_skip_llm_makes_no_calls() -> None:
+    def namer(topic, terms):  # pragma: no cover - must not run
+        raise AssertionError("no LLM calls with --skip-llm")
+
+    plan = naming.plan_names([make_topic()], namer, skip_llm=True, delay=0)
+    assert plan.called == 0
+    assert plan.updates[0]["keywords"] == ["crystal", "protein"]
+    assert "name" not in plan.updates[0]
+
+
+def test_plan_names_keeps_llm_name_on_small_drift() -> None:
+    old = ["crystal", "protein", "molecules", "interatomic"]
+    topic = make_topic(
+        name_source="llm",
+        keywords=old,
+        keywords_hash=naming.keywords_hash(old),
+    )
+    # Overlap 3/5 = 0.6: refresh the stored keywords, keep the name.
+    topic["keywords"] = ["crystal", "protein", "molecules", "lattice"]
+    plan = naming.plan_names([topic], lambda t, k: ("X", "Y"), delay=0)
+    assert plan.called == 0
+    assert "name" not in plan.updates[0]
+    assert plan.updates[0]["keywords_hash"] == naming.keywords_hash(topic["keywords"])
+
+
+# --- call_gemini -----------------------------------------------------------
+
+
+def test_call_gemini_sends_key_in_header_and_parses() -> None:
+    client = FakeClient([FakeResponse(200, gemini_payload())])
+    name, description = naming.call_gemini(
+        ["crystal"], ["A title"], None, api_key="secret-key", client=client
+    )
+    assert name == "Crystal Structure Prediction"
+    assert description == "Predicting crystals with ML."
+    request = client.calls[0]
+    assert request["headers"]["x-goog-api-key"] == "secret-key"
+    assert "secret-key" not in request["url"]
+    assert request["json"]["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_call_gemini_retries_on_429_with_backoff() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(429, headers={"retry-after": "7"}),
+            FakeResponse(200, gemini_payload()),
+        ]
+    )
+    waits: list[float] = []
+    name, _ = naming.call_gemini(
+        ["crystal"], [], None,
+        api_key="k", client=client, sleep=waits.append,
+    )
+    assert name == "Crystal Structure Prediction"
+    assert waits == [7.0]
+    assert len(client.calls) == 2
+
+
+def test_call_gemini_raises_after_exhausting_retries() -> None:
+    client = FakeClient([FakeResponse(429) for _ in range(naming.MAX_ATTEMPTS)])
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        naming.call_gemini(
+            ["crystal"], [], None, api_key="k", client=client, sleep=lambda _: None
+        )
+
+
+def test_call_gemini_rejects_non_200() -> None:
+    client = FakeClient([FakeResponse(403)])
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        naming.call_gemini(["crystal"], [], None, api_key="k", client=client)
+
+
+# --- Sibling check ---------------------------------------------------------
+
+
+def test_near_identical_pairs_only_compares_siblings() -> None:
+    topics = [
+        {"id": 1, "name": "General LLM Evaluation", "parent_topic_id": 9},
+        {"id": 2, "name": "General LLM Evaluations", "parent_topic_id": 9},
+        {"id": 3, "name": "General LLM Evaluation", "parent_topic_id": None},
+    ]
+    pairs = naming.near_identical_pairs(topics)
+    assert len(pairs) == 1
+    assert pairs[0][0] == "General LLM Evaluation"
+    assert pairs[0][1] == "General LLM Evaluations"
+
+
+def test_near_identical_pairs_ignores_unrelated_names() -> None:
+    topics = [
+        {"id": 1, "name": "Crystal Structure Prediction", "parent_topic_id": None},
+        {"id": 2, "name": "LLM Agent Safety", "parent_topic_id": None},
+    ]
+    assert naming.near_identical_pairs(topics) == []

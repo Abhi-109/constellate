@@ -42,6 +42,7 @@ from dotenv import load_dotenv
 
 from pipeline.embed import EMBEDDING_DIM, chunked
 from pipeline.ingest import create_supabase_client
+from pipeline.naming import keywords_hash
 
 logger = logging.getLogger("constellate.cluster")
 
@@ -468,7 +469,8 @@ def fetch_topics(client: Any) -> list[dict[str, Any]]:
             client.table("topics")
             .select(
                 "id, slug, name, description, centroid, paper_count, "
-                "trend_score, first_seen_at, last_computed_at, created_at"
+                "trend_score, first_seen_at, last_computed_at, created_at, "
+                "keywords, keywords_hash, name_source, parent_topic_id"
             )
             .order("id", desc=False)
             .range(offset, offset + FETCH_PAGE_SIZE - 1)
@@ -839,9 +841,15 @@ def cluster_papers(
                 "slug": cluster.slug,
                 "name": cluster.name,
                 "description": None,
+                # The keyword label survives naming: Stage 4 overwrites `name`
+                # with an LLM name and keeps this as `keywords`.
+                "keywords": cluster.keywords,
+                "keywords_hash": keywords_hash(cluster.keywords),
+                "name_source": "keywords",
                 "centroid": cluster.centroid,
                 "paper_count": len(cluster.members),
                 "trend_score": 0.0,
+                "trend_label": None,
                 "first_seen_at": now,
                 "last_computed_at": now,
                 "created_at": now,
@@ -864,20 +872,23 @@ def cluster_papers(
             len(new_clusters), len(new_parents), len(new_children),
         )
 
+    existing_by_id = {int(topic["id"]): topic for topic in existing_topics}
     for cluster in clusters:
         if cluster.matched:
             # Only these columns change; slug/trend_score/first_seen_at/
             # created_at/description are preserved by the PATCH.
-            update_topic(
-                client,
-                cluster.topic_id,
-                {
-                    "name": cluster.name,
-                    "centroid": cluster.centroid,
-                    "paper_count": len(cluster.members),
-                    "last_computed_at": now,
-                },
-            )
+            fields: dict[str, Any] = {
+                "centroid": cluster.centroid,
+                "paper_count": len(cluster.members),
+                "keywords": cluster.keywords,
+                "keywords_hash": keywords_hash(cluster.keywords),
+                "last_computed_at": now,
+            }
+            # Never clobber an LLM name with the keyword label; Stage 4 owns it.
+            existing = existing_by_id.get(cluster.topic_id, {})
+            if existing.get("name_source") != "llm":
+                fields["name"] = cluster.name
+            update_topic(client, cluster.topic_id, fields)
     matched_count = sum(1 for c in clusters if c.matched)
     if matched_count:
         logger.info("updated %d matched topics", matched_count)
