@@ -17,8 +17,12 @@ scikit-learn>=1.4    # TF-IDF/c-TF-IDF keyword labelling, metrics
 matplotlib>=3.8      # cluster preview scatter plot (docs/assets/cluster_preview.png)
 numpy>=1.26          # vector maths (pulled in by umap/hdbscan anyway)
 
+# --- Stage 4: migrations / trends / LLM naming -----------------------------
+psycopg[binary]>=3.2 # direct Postgres access: migrations, weekly trend aggregation
+# Gemini naming uses plain httpx (already above) against the REST API — no SDK.
+
 # --- Tests -----------------------------------------------------------------
 pytest>=8.0
 
-# --- Stages 4+ (added when those stages start; ask before adding more) -----
-# google-genai>=1.0  |  groq>=0.11   # Stage 6: weekly digest LLM
+# --- Stages 5+ (added when those stages start; ask before adding more) -----
+# groq>=0.11   # Stage 6: weekly digest LLM (if Groq is chosen over Gemini)

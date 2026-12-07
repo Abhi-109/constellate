@@ -35,6 +35,34 @@ alter table topics add column if not exists parent_topic_id bigint
 
 create index if not exists topics_parent_topic_id_idx on topics (parent_topic_id);
 
+-- Stage 4 — LLM naming + trends.
+-- `name` is the short LLM name; `keywords` keeps the c-TF-IDF label it was
+-- derived from (and names the topic when no LLM call happens).
+-- `keywords_hash` / `name_source` make naming idempotent: only topics with no
+-- LLM name yet, or with substantially changed keywords, are re-sent.
+alter table topics add column if not exists keywords text[];
+alter table topics add column if not exists keywords_hash text;
+alter table topics add column if not exists name_source text not null default 'keywords';
+alter table topics add column if not exists trend_label text;
+
+-- A topic too small to score a trend gets a NULL score ("too small"),
+-- so the Stage 0 NOT NULL default has to go. Idempotent.
+alter table topics alter column trend_score drop not null;
+
+-- ----------------------------------------------------------------------------
+-- topic_weekly — per-topic paper counts per ISO week (Monday, UTC).
+-- Written by Stage 4 (trends); the star-map reads it for sparklines.
+-- ----------------------------------------------------------------------------
+create table if not exists topic_weekly (
+  topic_id    bigint not null references topics (id) on delete cascade,
+  week_start  date not null,
+  paper_count integer not null default 0,
+  primary key (topic_id, week_start)
+);
+
+create index if not exists topic_weekly_week_start_idx
+  on topic_weekly (week_start desc);
+
 -- ----------------------------------------------------------------------------
 -- papers — one row per arXiv paper.
 -- Written by Stage 1 (ingest), embedding filled by Stage 2, topic by Stage 3.
@@ -107,6 +135,7 @@ create table if not exists user_interests (
 -- ----------------------------------------------------------------------------
 alter table papers enable row level security;
 alter table topics enable row level security;
+alter table topic_weekly enable row level security;
 alter table user_interests enable row level security;
 
 -- ----------------------------------------------------------------------------

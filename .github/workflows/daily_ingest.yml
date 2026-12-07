@@ -49,6 +49,7 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
       # fastembed reads this env var for its model cache (see pipeline/embed.py).
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
     steps:
@@ -74,6 +75,10 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -q
+
+      # schema.sql is idempotent; this applies any new additive migration.
+      - name: Apply database migrations
+        run: python -m pipeline.migrate
 
       - name: Ingest papers
         # Each run fetches one UTC day per chunk (submittedDate range) and

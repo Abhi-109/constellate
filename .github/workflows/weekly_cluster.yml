@@ -45,6 +45,8 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,6 +62,10 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -q
+
+      # schema.sql is idempotent; this applies any new additive migration.
+      - name: Apply database migrations
+        run: python -m pipeline.migrate
 
       # Clustering needs every paper to have a vector; this is a no-op when the
       # daily workflow has already embedded everything.
