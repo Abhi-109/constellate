@@ -27,6 +27,14 @@ create table if not exists topics (
 
 create index if not exists topics_trend_score_idx on topics (trend_score desc);
 
+-- Second-level split (Stage 3): a sub-topic created by re-clustering an
+-- oversized parent points at that parent. Nullable: top-level topics have no
+-- parent, and children outlive a parent that loses every paper to them.
+alter table topics add column if not exists parent_topic_id bigint
+  references topics(id) on delete set null;
+
+create index if not exists topics_parent_topic_id_idx on topics (parent_topic_id);
+
 -- ----------------------------------------------------------------------------
 -- papers — one row per arXiv paper.
 -- Written by Stage 1 (ingest), embedding filled by Stage 2, topic by Stage 3.

@@ -185,8 +185,22 @@ Done:
     preserved (verified: embedding byte-identical after an omitting upsert)
   - `--dry-run` prints clusters, sizes, noise % and per-cluster keywords and
     saves `docs/assets/cluster_preview.png`, writing nothing to the database
+  - **Tuning flags:** `--min-samples` (HDBSCAN density; unset = HDBSCAN
+    default) and `--umap-neighbors` (both reductions). Both default to the
+    previous behaviour.
+  - **Second-level split:** every topic above `--split-threshold` papers
+    (default 250) is re-clustered on its own embeddings — fresh UMAP 10-dim +
+    HDBSCAN (`min_cluster_size=10`, `min_samples=3`, fixed `random_state`).
+    Two or more sub-clusters replace the parent as child topics; the sub-run's
+    noise stays on the parent (which keeps the label it had for its full
+    membership); fewer than two children leaves the parent untouched.
+    `topics.parent_topic_id` links children to the parent for map grouping.
+  - **Keyword quality:** a term must appear in ≥5 papers of the cluster
+    (`DEFAULT_MIN_TERM_PAPERS`), so one-paper acronyms no longer name topics;
+    tiny clusters fall back to their unfiltered ranking.
   - Weekly workflow (`weekly_cluster.yml`, Mon 05:00 UTC + dispatch): tests →
-    embed → cluster, with `min_cluster_size` / `top_keywords` / `dry_run` inputs
+    embed → cluster, with `min_cluster_size` / `min_samples` / `top_keywords` /
+    `dry_run` inputs
   - **Verified live (dry-run):** 3423 papers → **28 clusters, 40.5% noise**
     (min 17 / median 42 / max 302 papers), keywords sensible (e.g. "molecular,
     crystal, protein", "road, lane, vehicle, lidar"), preview PNG rendered,
@@ -196,8 +210,10 @@ Done:
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 118 passing (67 ingest + 21 embed + 30 cluster), no network/DB
-in tests.
+**Test suite:** 135 passing (67 ingest + 21 embed + 47 cluster), no network/DB
+in tests. The split tests use synthetic blobs; because HDBSCAN with
+`min_samples=3` shatters almost any blob, the "single blob does not split" case
+stubs the clusterer instead of relying on a lucky dataset.
 
 **Outstanding manual steps:**
 
@@ -207,6 +223,10 @@ in tests.
    backfill are done.)
 2. ~~Re-run `supabase/schema.sql` for the `map_x`/`map_y` columns~~ — **done**;
    both columns verified present, so `pipeline.cluster` can write.
+3. **Run `supabase/schema.sql` again for `topics.parent_topic_id`** (or just
+   its `alter table topics add column if not exists parent_topic_id ...` and
+   index lines). Required before a real (non-`--dry-run`) clustering run can
+   write split children; dry runs work without it.
 
 **Stage 3 tuning (live):** `--min-samples` / `--umap-neighbors` flags added.
 On 12,555 papers, `min_cluster_size=15 min_samples=3` gave **160 clusters,
@@ -214,5 +234,13 @@ On 12,555 papers, `min_cluster_size=15 min_samples=3` gave **160 clusters,
 160 rows in `topics`, 8,069 papers with `topic_id`, 12,555 with `map_x`.
 `weekly_cluster.yml` now defaults to `min_cluster_size=15 min_samples=3`.
 Preview PNGs for every sweep live in `docs/assets/cluster_preview*.png`.
+
+**Second-level split (dry-run only so far):** with `--split-threshold 250` the
+same settings split the two largest topics — 561 papers → 18 children (127
+noise left on the parent) and 395 → 11 children (117 noise) — for **189 topics,
+35.7% noise, max topic 218**. `min_samples=3` is permissive enough that big
+topics fragment into many small (10–100 paper) children; raise `min_samples`
+if that is too fine-grained. The split has **not** been written to the DB: the
+`topics.parent_topic_id` migration below must be applied first.
 
 **Next:** Stage 4 (Trends) — blocked on the user's explicit go-ahead.

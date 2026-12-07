@@ -56,6 +56,18 @@ DEFAULT_MIN_CLUSTER_SIZE = 15
 # None leaves HDBSCAN's own default in place (min_samples = min_cluster_size).
 DEFAULT_MIN_SAMPLES: int | None = None
 
+# --- Second-level split ----------------------------------------------------
+# A topic with more papers than this is re-clustered on its own embeddings so
+# broad "everything about X" blobs break into their real sub-topics.
+DEFAULT_SPLIT_THRESHOLD = 250
+SPLIT_MIN_CLUSTER_SIZE = 10         # HDBSCAN settings for a sub-run
+SPLIT_MIN_SAMPLES = 3
+
+# --- Keyword quality -------------------------------------------------------
+# A term must appear in at least this many papers of a cluster to be used: it
+# keeps one-paper acronyms out of topic names.
+DEFAULT_MIN_TERM_PAPERS = 5
+
 # --- Labelling / matching --------------------------------------------------
 DEFAULT_TOP_KEYWORDS = 4            # terms in the auto-generated topic name
 DEFAULT_MATCH_THRESHOLD = 0.6       # cosine sim to adopt an existing topic id
@@ -147,6 +159,7 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 def compute_cluster_keywords(
     clusters: Sequence[Sequence[str]],
     top_n: int = DEFAULT_TOP_KEYWORDS,
+    min_paper_df: int = DEFAULT_MIN_TERM_PAPERS,
 ) -> list[list[str]]:
     """Class-based TF-IDF (c-TF-IDF) keywords for each cluster.
 
@@ -155,6 +168,11 @@ def compute_cluster_keywords(
     cluster but rare elsewhere ranks highest (the approach BERTopic uses).
     `sublinear_tf` damps runaway term counts, so a word like "model" that
     appears in every cluster cannot crowd out a distinctive term.
+
+    `min_paper_df` drops terms that appear in fewer than that many papers of
+    the cluster, so a single-paper acronym cannot name a 300-paper topic. A
+    cluster too small to satisfy the filter falls back to its unfiltered
+    ranking rather than losing its name.
 
     Returns one list of up to `top_n` terms per cluster, in input order; a
     cluster whose text yields no usable terms gets an empty list.
@@ -180,6 +198,9 @@ def compute_cluster_keywords(
         return [[] for _ in clusters]
 
     terms = vectorizer.get_feature_names_out()
+    # Same tokenisation as the vectoriser, so document frequency counts the
+    # terms exactly as TF-IDF sees them (stopwords already removed).
+    analyzer = vectorizer.build_analyzer()
     results: list[list[str]] = []
     for row in range(matrix.shape[0]):
         scores = matrix[row].toarray().ravel()
@@ -187,7 +208,20 @@ def compute_cluster_keywords(
             ((terms[i], float(scores[i])) for i in range(len(terms)) if scores[i] > 0),
             key=lambda kv: (-kv[1], kv[0]),
         )
-        results.append([term for term, _ in ranked[:top_n]])
+        if min_paper_df > 1:
+            document_freq: Counter[str] = Counter()
+            for document in clusters[row]:
+                document_freq.update(set(analyzer(document)))
+            kept = [
+                term for term, _ in ranked
+                if document_freq.get(term, 0) >= min_paper_df
+            ]
+            if not kept:
+                # Cluster too small to meet the filter: keep its best terms.
+                kept = [term for term, _ in ranked]
+            results.append(kept[:top_n])
+        else:
+            results.append([term for term, _ in ranked[:top_n]])
     return results
 
 
@@ -201,6 +235,65 @@ def generate_topic_name(terms: Sequence[str]) -> str:
     its callers stay unchanged when the LLM lands.
     """
     return ", ".join(terms) if terms else "unlabelled topic"
+
+
+def split_cluster(
+    vectors: Sequence[Sequence[float]],
+    members: Sequence[int],
+    *,
+    min_cluster_size: int = SPLIT_MIN_CLUSTER_SIZE,
+    min_samples: int | None = SPLIT_MIN_SAMPLES,
+    umap_neighbors: int = UMAP_N_NEIGHBORS,
+    random_state: int = RANDOM_STATE,
+) -> tuple[list[list[int]], list[int]]:
+    """Re-cluster one oversized topic on its own embeddings.
+
+    Runs a fresh UMAP (CLUSTER_DIM) + HDBSCAN over just `members` (indices into
+    `vectors`). Returns `(children, noise)`, both lists of original indices:
+
+    - `children` holds at least two sub-clusters when the split succeeded, and
+      is empty when the topic is really one blob (the caller keeps the parent).
+    - `noise` are the papers the sub-run could not place; the caller re-attaches
+      them to the parent topic. It is only meaningful when `children` is set.
+
+    `min_cluster_size`/`min_samples`/`random_state` are fixed by default so a
+    weekly run gives the same split for the same papers.
+    """
+    import hdbscan
+    import umap
+
+    member_list = [int(i) for i in members]
+    # Two clusters need at least 2 * min_cluster_size papers.
+    if len(member_list) < max(2, 2 * min_cluster_size):
+        return [], []
+
+    sub = np.asarray([vectors[i] for i in member_list], dtype=np.float32)
+    n_neighbors = max(2, min(umap_neighbors, len(member_list) - 1))
+    reduced = umap.UMAP(
+        n_components=CLUSTER_DIM,
+        n_neighbors=n_neighbors,
+        min_dist=UMAP_MIN_DIST,
+        metric=UMAP_METRIC,
+        random_state=random_state,
+    ).fit_transform(sub)
+
+    labels = hdbscan.HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
+        metric="euclidean",
+        cluster_selection_method="eom",
+    ).fit_predict(reduced)
+    labels = np.asarray(labels, dtype=int)
+
+    groups = group_by_label(labels.tolist())
+    if len(groups) < 2:
+        return [], []
+
+    children = [
+        [member_list[i] for i in sorted(groups[label])] for label in sorted(groups)
+    ]
+    noise = [member_list[i] for i, label in enumerate(labels) if int(label) == -1]
+    return children, noise
 
 
 def group_by_label(labels: Sequence[int]) -> dict[int, list[int]]:
@@ -269,6 +362,8 @@ def format_preview(
     n_matched: int,
     plot_path: str,
     dry_run: bool,
+    split_threshold: int | None = None,
+    splits: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Human-readable summary printed by --dry-run (and after a real run)."""
     mode = "dry run — no database writes" if dry_run else "writing to Supabase"
@@ -289,6 +384,21 @@ def format_preview(
             f"topic matching: {matched} matched existing | "
             f"{len(clusters) - matched} new topics"
         )
+        if splits:
+            lines.append("")
+            lines.append(
+                f"second-level split (clusters over {split_threshold} papers):"
+            )
+            for record in splits:
+                child_sizes = ", ".join(str(n) for n in record["children"])
+                kept = record["noise"]
+                tail = (
+                    f"{kept} noise kept on parent" if kept else "parent emptied"
+                )
+                lines.append(
+                    f"  #{record['label']:02d} ({record['size']:>4} papers) -> "
+                    f"{len(record['children'])} children [{child_sizes}]; {tail}"
+                )
         lines.append("")
         for position, cluster in enumerate(clusters):
             state = "matched" if cluster.matched else "new"
@@ -315,6 +425,7 @@ class ClusterInfo:
     slug: str = ""
     topic_id: int | None = None      # existing id, or filled in after insert
     matched: bool = False            # True when adopted from an existing topic
+    parent: "ClusterInfo | None" = None  # set for children of a second-level split
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +559,83 @@ def save_scatter_plot(
     logger.info("preview plot saved to %s", destination)
 
 
+def split_oversized_clusters(
+    clusters: Sequence[ClusterInfo],
+    vectors: Sequence[Sequence[float]],
+    papers: Sequence[Mapping[str, Any]],
+    *,
+    split_threshold: int,
+    top_keywords: int,
+    umap_neighbors: int,
+    random_state: int,
+    taken_slugs: set[str],
+) -> tuple[list[ClusterInfo], list[dict[str, Any]]]:
+    """Replace every topic larger than `split_threshold` with its sub-topics.
+
+    A parent whose sub-run finds two or more sub-clusters is replaced by those
+    children; papers the sub-run rejects as noise stay on the parent, which
+    keeps the name it had for its full membership. A parent that stays whole
+    (or loses every paper to children) is left alone / dropped respectively.
+
+    Returns the new cluster list (children carry `parent` for the DB link) and
+    one record per successful split for the preview report.
+    """
+    result: list[ClusterInfo] = []
+    records: list[dict[str, Any]] = []
+
+    for cluster in clusters:
+        if len(cluster.members) <= split_threshold:
+            result.append(cluster)
+            continue
+
+        children, noise = split_cluster(
+            vectors,
+            cluster.members,
+            umap_neighbors=umap_neighbors,
+            random_state=random_state,
+        )
+        if len(children) < 2:
+            result.append(cluster)
+            continue
+
+        # Name the parent from all its papers *before* it sheds the children,
+        # so a residual parent keeps its original label.
+        documents = [
+            f"{papers[i].get('title') or ''} {papers[i].get('abstract') or ''}".strip()
+            for i in cluster.members
+        ]
+        cluster.keywords = compute_cluster_keywords([documents], top_n=top_keywords)[0]
+        cluster.name = generate_topic_name(cluster.keywords)
+        cluster.slug = unique_slug(slugify(cluster.name), taken_slugs)
+
+        parent_size = len(cluster.members)
+        if noise:
+            cluster.members = sorted(noise)
+            cluster.centroid = mean_vector([vectors[i] for i in cluster.members])
+            result.append(cluster)
+
+        for members in children:
+            result.append(
+                ClusterInfo(
+                    label=cluster.label,
+                    members=sorted(members),
+                    centroid=mean_vector([vectors[i] for i in sorted(members)]),
+                    parent=cluster,
+                )
+            )
+
+        records.append(
+            {
+                "label": cluster.label,
+                "size": parent_size,
+                "children": [len(members) for members in children],
+                "noise": len(noise),
+            }
+        )
+
+    return result, records
+
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -459,6 +647,7 @@ def cluster_papers(
     min_cluster_size: int,
     min_samples: int | None = None,
     umap_neighbors: int = UMAP_N_NEIGHBORS,
+    split_threshold: int = DEFAULT_SPLIT_THRESHOLD,
     top_keywords: int,
     match_threshold: float,
     random_state: int,
@@ -541,11 +730,10 @@ def cluster_papers(
         random_state=random_state,
     ).fit_transform(matrix)
 
-    # --- group, centroid, label, match ------------------------------------
+    # --- group, centroid, split, label, match ------------------------------
     groups = group_by_label(labels.tolist())
-    ordered_labels = sorted(groups)
     clusters: list[ClusterInfo] = []
-    for label in ordered_labels:
+    for label in sorted(groups):
         members = groups[label]
         clusters.append(
             ClusterInfo(
@@ -555,25 +743,48 @@ def cluster_papers(
             )
         )
 
-    # Keywords across all clusters at once (c-TF-IDF needs the global IDF).
+    taken_slugs = set(existing_slugs)
+    split_records: list[dict[str, Any]] = []
+    if split_threshold > 0:
+        clusters, split_records = split_oversized_clusters(
+            clusters,
+            vectors,
+            papers,
+            split_threshold=split_threshold,
+            top_keywords=top_keywords,
+            umap_neighbors=umap_neighbors,
+            random_state=random_state,
+            taken_slugs=taken_slugs,
+        )
+        for record in split_records:
+            logger.info(
+                "split cluster #%d (%d papers) into %d children %s "
+                "(%d noise kept on the parent)",
+                record["label"], record["size"], len(record["children"]),
+                record["children"], record["noise"],
+            )
+
+    # Keywords across all final clusters at once (c-TF-IDF needs the global
+    # IDF); a parent frozen by a split keeps the name it already has.
     cluster_documents = [
         [f"{papers[i].get('title') or ''} {papers[i].get('abstract') or ''}".strip()
          for i in cluster.members]
         for cluster in clusters
     ]
     all_keywords = compute_cluster_keywords(cluster_documents, top_n=top_keywords)
+    for position, cluster in enumerate(clusters):
+        if cluster.keywords:
+            continue
+        cluster.keywords = all_keywords[position]
+        cluster.name = generate_topic_name(cluster.keywords)
+        cluster.slug = unique_slug(slugify(cluster.name), taken_slugs)
 
     matches = match_topics(
         [cluster.centroid for cluster in clusters],
         existing_for_match,
         threshold=match_threshold,
     )
-
-    taken_slugs = set(existing_slugs)
     for position, cluster in enumerate(clusters):
-        cluster.keywords = all_keywords[position]
-        cluster.name = generate_topic_name(cluster.keywords)
-        cluster.slug = unique_slug(slugify(cluster.name), taken_slugs)
         if position in matches:
             cluster.topic_id = matches[position]
             cluster.matched = True
@@ -582,9 +793,23 @@ def cluster_papers(
     matched_ids = {c.topic_id for c in clusters if c.matched}
 
     # --- preview plot (written in both modes so you can eyeball a dry run) --
-    save_scatter_plot(coords_2d, labels, plot_path, len(clusters))
+    # Colour by final topic so split children are visible as separate colours.
+    display_labels = np.full(n_papers, -1, dtype=int)
+    for position, cluster in enumerate(clusters):
+        for index in cluster.members:
+            display_labels[index] = position
+    save_scatter_plot(coords_2d, display_labels, plot_path, len(clusters))
 
-    report = format_preview(n_papers, clusters, n_noise, len(matches), plot_path, dry_run)
+    report = format_preview(
+        n_papers,
+        clusters,
+        n_noise,
+        len(matches),
+        plot_path,
+        dry_run,
+        split_threshold=split_threshold,
+        splits=split_records,
+    )
 
     if dry_run:
         logger.info("dry run complete\n%s", report)
@@ -593,6 +818,7 @@ def cluster_papers(
             "clusters": len(clusters),
             "noise": n_noise,
             "matched": len(matches),
+            "splits": len(split_records),
             "plotted": True,
             "dry_run": True,
         }
@@ -601,7 +827,13 @@ def cluster_papers(
     now = datetime.now(timezone.utc).isoformat()
 
     new_clusters = [c for c in clusters if not c.matched]
-    if new_clusters:
+    # Parents before children: a child's parent_topic_id must already exist.
+    new_parents = [c for c in new_clusters if c.parent is None]
+    new_children = [c for c in new_clusters if c.parent is not None]
+
+    def _insert_new(batch: Sequence[ClusterInfo]) -> None:
+        if not batch:
+            return
         insert_rows = [
             {
                 "slug": cluster.slug,
@@ -613,14 +845,24 @@ def cluster_papers(
                 "first_seen_at": now,
                 "last_computed_at": now,
                 "created_at": now,
+                "parent_topic_id": (
+                    cluster.parent.topic_id if cluster.parent is not None else None
+                ),
             }
-            for cluster in new_clusters
+            for cluster in batch
         ]
         inserted = insert_topics(client, insert_rows)
         id_by_slug = {row["slug"]: row["id"] for row in inserted}
-        for cluster in new_clusters:
+        for cluster in batch:
             cluster.topic_id = id_by_slug[cluster.slug]
-        logger.info("inserted %d new topics", len(new_clusters))
+
+    _insert_new(new_parents)
+    _insert_new(new_children)
+    if new_clusters:
+        logger.info(
+            "inserted %d new topics (%d parents, %d split children)",
+            len(new_clusters), len(new_parents), len(new_children),
+        )
 
     for cluster in clusters:
         if cluster.matched:
@@ -648,13 +890,16 @@ def cluster_papers(
         logger.info("zeroed %d orphaned topics", len(orphans))
 
     # --- write paper assignments + map coordinates --------------------------
-    label_to_position = {label: pos for pos, label in enumerate(ordered_labels)}
+    position_of_paper = [-1] * n_papers
+    for position, cluster in enumerate(clusters):
+        for index in cluster.members:
+            position_of_paper[index] = position
     paper_rows: list[dict[str, Any]] = []
     for index, paper in enumerate(papers):
-        label = int(labels[index])
+        position = position_of_paper[index]
         topic_id: int | None = None
-        if label != -1:
-            topic_id = clusters[label_to_position[label]].topic_id
+        if position >= 0:
+            topic_id = clusters[position].topic_id
         paper_rows.append(
             {
                 "id": paper["id"],
@@ -676,6 +921,7 @@ def cluster_papers(
         "clusters": len(clusters),
         "noise": n_noise,
         "matched": matched_count,
+        "splits": len(split_records),
         "new_topics": len(new_clusters),
         "written": written,
         "plotted": True,
@@ -735,6 +981,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--split-threshold",
+        type=int,
+        default=DEFAULT_SPLIT_THRESHOLD,
+        metavar="N",
+        help=(
+            "re-cluster any topic with more than N papers into sub-topics "
+            f"(default: {DEFAULT_SPLIT_THRESHOLD}; 0 disables the split)"
+        ),
+    )
+    parser.add_argument(
         "--random-state",
         type=int,
         default=RANDOM_STATE,
@@ -778,6 +1034,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.umap_neighbors < 2:
         logger.error("--umap-neighbors must be >= 2")
         return 1
+    if args.split_threshold < 0:
+        logger.error("--split-threshold must be >= 0 (0 disables the split)")
+        return 1
     if args.top_keywords < 1:
         logger.error("--top-keywords must be >= 1")
         return 1
@@ -793,10 +1052,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     logger.info(
         "Constellate cluster | min_cluster_size=%d min_samples=%s "
-        "umap_neighbors=%d top_keywords=%d match_threshold=%s "
-        "random_state=%d dry_run=%s",
+        "umap_neighbors=%d split_threshold=%d top_keywords=%d "
+        "match_threshold=%s random_state=%d dry_run=%s",
         args.min_cluster_size, args.min_samples, args.umap_neighbors,
-        args.top_keywords, args.match_threshold, args.random_state, args.dry_run,
+        args.split_threshold, args.top_keywords, args.match_threshold,
+        args.random_state, args.dry_run,
     )
 
     try:
@@ -805,6 +1065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_cluster_size=args.min_cluster_size,
             min_samples=args.min_samples,
             umap_neighbors=args.umap_neighbors,
+            split_threshold=args.split_threshold,
             top_keywords=args.top_keywords,
             match_threshold=args.match_threshold,
             random_state=args.random_state,

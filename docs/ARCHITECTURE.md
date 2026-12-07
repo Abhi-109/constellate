@@ -88,6 +88,18 @@ and verified, stages 4–7 are not — see the status table in `AGENTS.md`.
 - **Idempotency:** all writes are keyed on `papers.id`; re-running a day's
   ingest changes nothing (upsert without touching `embedding`, so Stage 2 work
   survives).
+- **Second-level split:** any cluster larger than `--split-threshold`
+  (default 250 papers) is re-clustered on its own embeddings with a fresh UMAP
+  (10-dim) + HDBSCAN (`min_cluster_size=10`, `min_samples=3`, fixed
+  `random_state`). Two or more sub-clusters replace the parent as child topics
+  (`topics.parent_topic_id`); the sub-run's noise papers stay on the parent so
+  no paper is lost, and a run that finds fewer than two sub-clusters leaves the
+  parent untouched. Children are matched by centroid like every other topic, so
+  ids stay stable across weeks.
+- **Keyword quality:** a term must appear in at least 5 papers of a cluster to
+  be used in its name, which stops one-paper acronyms from naming a large
+  topic; a cluster too small to meet the filter falls back to its unfiltered
+  ranking instead of losing its name.
 - **Embedding idempotency:** Stage 2 only selects rows where
   `embedding IS NULL`, so daily runs process exactly the papers ingest just
   added, and `--backfill` can be re-run safely at any time.

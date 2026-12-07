@@ -86,8 +86,17 @@ One row per constellation (cluster). Written by Stage 3, scored by Stage 4.
 | `first_seen_at` | `timestamptz` | When the cluster first appeared |
 | `last_computed_at` | `timestamptz` | Last time count/score were refreshed |
 | `created_at` | `timestamptz` | |
+| `parent_topic_id` | `bigint` FK → `topics.id`, nullable | Set on a sub-topic created by the second-level split; null for top-level topics |
 
-Indexes: B-tree on `trend_score` (map ordering), unique on `slug`.
+Indexes: B-tree on `trend_score` (map ordering) and on `parent_topic_id`
+(grouping sub-topics on the map), unique on `slug`.
+
+A topic with more than `--split-threshold` papers (default 250) is re-clustered
+on its own embeddings; if that finds two or more sub-clusters they become child
+topics pointing at the parent, while the papers the sub-run calls noise stay on
+the parent. Children carry their own centroid, keywords and `paper_count`, and
+take part in the same centroid matching as any other topic, so their ids stay
+stable week to week too.
 
 ## `user_interests`
 
