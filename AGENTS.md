@@ -239,10 +239,20 @@ Done:
     `topics.keywords`. Distinct sibling names requested; mixed-bag topics get
     honest general names. Cache: `keywords_hash` skips unchanged lists, and a
     new hash only triggers a call when keyword Jaccard overlap is < 0.5;
-    `--skip-llm` refreshes keywords without API calls. 4.5 s between calls,
-    exponential backoff on 429 (honours `Retry-After`); missing key, failure
-    or invalid JSON keeps the keyword label. Sibling names with difflib ratio
-    ≥ 0.8 are printed.
+    `--skip-llm` refreshes keywords without API calls. 8 s between calls,
+    exponential backoff on 429/503 (honours `Retry-After`), and a circuit
+    breaker: a "per day" 429 stops the run cleanly instead of retrying every
+    remaining topic. Each topic is persisted as soon as it is named, so an
+    interrupted run resumes from the cache. Missing key, failure or invalid
+    JSON keeps the keyword label. Sibling names with difflib ratio ≥ 0.8 are
+    printed.
+  - **Verified live:** migration applied (33 statements, one transaction);
+    trends wrote 567 weekly counts (3 complete weeks: Nov 9, 16, 23) with
+    **47 rising / 8 fading / 53 stable / 81 too small**; naming wrote **189
+    names + descriptions**, 0 failures, and printed 4 near-identical sibling
+    pairs. Free-tier reality: `gemini-2.0-flash` is retired (404),
+    `gemini-3.5-flash` allows ~20 requests/day, `gemini-3.5-flash-lite` 500/day
+    — the default. `GEMINI_MODEL` overrides it.
   - `cluster.py` now writes `keywords` / `keywords_hash` / `name_source` and
     **never overwrites an LLM name** on later runs.
   - Weekly workflow runs tests → migrate → embed → cluster → trends → naming
@@ -252,8 +262,8 @@ Done:
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 195 passing (67 ingest + 21 embed + 47 cluster + 20 trends +
-26 naming + 14 migrate), no network/DB in tests (Gemini and psycopg are
+**Test suite:** 198 passing (67 ingest + 21 embed + 47 cluster + 20 trends +
+29 naming + 14 migrate), no network/DB in tests (Gemini and psycopg are
 mocked). The split tests use synthetic blobs; because HDBSCAN with
 `min_samples=3` shatters almost any blob, the "single blob does not split" case
 stubs the clusterer instead of relying on a lucky dataset.
@@ -279,5 +289,11 @@ and 395 → 11 children (117 noise) — for **189 topics, 35.7% noise, max topic
 enough that big topics fragment into many small (10–100 paper) children; raise
 `min_samples` if that is too fine-grained. Both split parents matched their
 existing rows, so only the 29 children were inserted.
+
+**Known free-tier limit:** the Gemini lite model allows 500 generateContent
+requests per day for this key. Retries count against it, so a full corpus
+re-name cannot always finish in one day; the cache + incremental writes make
+the next run continue where the quota stopped (remaining topics keep keyword
+labels meanwhile).
 
 **Next:** Stage 5 (Map UI) — blocked on the user's explicit go-ahead.

@@ -14,6 +14,7 @@ class FakeResponse:
         self.status_code = status_code
         self._payload = payload
         self.headers = headers or {}
+        self.text = ""
 
     def json(self):
         return self._payload
@@ -281,6 +282,37 @@ def test_call_gemini_raises_after_exhausting_retries() -> None:
         naming.call_gemini(
             ["crystal"], [], None, api_key="k", client=client, sleep=lambda _: None
         )
+
+
+def test_call_gemini_stops_on_daily_quota() -> None:
+    response = FakeResponse(429)
+    response.text = (
+        '{"error":{"message":"Quota exceeded ... requests per day limit '
+        'exceeded on Free Tier."}}'
+    )
+    client = FakeClient([response])
+    with pytest.raises(naming.QuotaExhausted):
+        naming.call_gemini(
+            ["crystal"], [], None, api_key="k", client=client,
+            sleep=lambda _: None,
+        )
+    assert len(client.calls) == 1  # no retry storm
+
+
+def test_plan_names_stops_calling_after_quota_exhaustion() -> None:
+    calls: list[int] = []
+
+    def namer(topic, terms):
+        calls.append(topic["id"])
+        raise naming.QuotaExhausted("Gemini free-tier daily quota exhausted")
+
+    plan = naming.plan_names(
+        [make_topic(id=1), make_topic(id=2), make_topic(id=3)], namer, delay=0
+    )
+    assert calls == [1]          # stops after the first quota error
+    assert plan.quota_exhausted is True
+    assert plan.processed == 1
+    assert "name" not in plan.updates[0]
 
 
 def test_call_gemini_rejects_non_200() -> None:

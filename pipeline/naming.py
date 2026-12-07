@@ -76,6 +76,10 @@ SIBLING_SIMILARITY = 0.8         # difflib ratio to report as near-identical
 NameFn = Callable[[Mapping[str, Any], Sequence[str]], tuple[str, str]]
 
 
+class QuotaExhausted(RuntimeError):
+    """The free-tier daily quota is gone; retrying today cannot help."""
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers (no I/O — unit tested)
 # ---------------------------------------------------------------------------
@@ -224,6 +228,8 @@ class NamingPlan:
     failures: list[tuple[int, str]] = field(default_factory=list)
     skipped_cached: int = 0
     called: int = 0
+    processed: int = 0
+    quota_exhausted: bool = False
 
 
 def plan_names(
@@ -244,6 +250,7 @@ def plan_names(
     """
     plan = NamingPlan()
     for position, topic in enumerate(topics):
+        plan.processed = position + 1
         keywords = topic_keywords(topic)
         if not keywords:
             continue
@@ -274,6 +281,18 @@ def plan_names(
             name, description = namer(topic, keywords)
             if not name or not description:
                 raise ValueError("empty name or description")
+        except QuotaExhausted as exc:
+            # Not transient: stop calling and leave the rest unnamed for a
+            # later run instead of burning retries on every remaining topic.
+            logger.warning(
+                "%s — stopping after %d topics; the rest keep keyword labels",
+                exc, plan.called,
+            )
+            plan.quota_exhausted = True
+            plan.updates.append(update)
+            if on_update:
+                on_update(update)
+            break
         except Exception as exc:  # noqa: BLE001 — a bad name must never kill the run
             logger.warning(
                 "naming failed for topic %s (%s) — keeping keyword label",
@@ -358,6 +377,9 @@ def call_gemini(
                     raise RuntimeError(f"Gemini request failed: {exc}") from exc
                 sleep(_retry_delay(None, attempt))
                 continue
+
+            if response.status_code == 429 and "per day" in response.text.lower():
+                raise QuotaExhausted("Gemini free-tier daily quota exhausted")
 
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt == MAX_ATTEMPTS - 1:
@@ -525,11 +547,17 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
             writer.close()
 
     logger.info(
-        "naming plan: %d topics | %d to call | %d cached | %d failures | "
+        "naming plan: %d topics | %d called | %d cached | %d failures | "
         "model=%s",
         len(topics), plan.called, plan.skipped_cached,
         len(plan.failures), model,
     )
+    if plan.quota_exhausted:
+        logger.warning(
+            "Gemini daily quota ran out mid-run; %d topics keep keyword "
+            "labels and will be named on the next run",
+            len(topics) - plan.processed,
+        )
 
     # Apply in memory so the sibling check sees the final names.
     final = {topic["id"]: dict(topic) for topic in topics}
