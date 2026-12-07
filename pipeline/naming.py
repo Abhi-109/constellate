@@ -26,8 +26,9 @@ Usage:
     python -m pipeline.naming --skip-llm  # keywords/hashes only
 
 Secrets (never hardcode): GEMINI_API_KEY, SUPABASE_DB_URL.
-Config: GEMINI_MODEL (default `gemini-3.5-flash`; `gemini-2.0-flash` is no
-longer served and the lite model was overloaded when this was written).
+Config: GEMINI_MODEL (default `gemini-3.5-flash-lite`; `gemini-2.0-flash` is
+no longer served, and the full `gemini-3.5-flash` free tier allows only ~20
+requests per day — not enough to name a corpus).
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ logger = logging.getLogger("constellate.naming")
 GEMINI_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 )
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 MODEL_ENV_VAR = "GEMINI_MODEL"
 API_KEY_ENV_VAR = "GEMINI_API_KEY"
 REQUEST_TIMEOUT_SECONDS = 30.0

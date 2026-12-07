@@ -232,7 +232,7 @@ Done:
     `--dry-run` prints top 10 rising/fading with weekly counts and the
     too-small count.
   - **Naming (`pipeline/naming.py`):** Gemini REST (`GEMINI_MODEL`, default
-    `gemini-3.5-flash`; `gemini-2.0-flash` is no longer served) from
+    `gemini-3.5-flash-lite`; `gemini-2.0-flash` is no longer served) from
     keywords + ~10 recent titles + parent name;
     JSON name (2–5 words) + one-sentence description stored in
     `topics.name` / `topics.description`, keyword label kept in
