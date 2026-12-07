@@ -233,12 +233,14 @@ def plan_names(
     skip_llm: bool = False,
     delay: float = CALL_DELAY_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    on_update: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> NamingPlan:
     """Decide and (unless skipped) fetch a name for every topic.
 
     `namer(topic, keywords)` returns `(name, description)` or raises; a raise
-    is logged and the keyword label is kept. Writes nothing here — the caller
-    persists `plan.updates`.
+    is logged and the keyword label is kept. When given, `on_update` is called
+    for each result so a long run can persist incrementally and resume after
+    an interruption (cached topics are skipped next time).
     """
     plan = NamingPlan()
     for position, topic in enumerate(topics):
@@ -257,11 +259,15 @@ def plan_names(
             # Only refresh the hash if the list drifted but stayed similar.
             if topic.get("keywords_hash") != digest:
                 plan.updates.append(update)
+                if on_update:
+                    on_update(update)
             continue
 
         if skip_llm or namer is None:
             # Keeps the keyword label; still stores the label + hash.
             plan.updates.append(update)
+            if on_update:
+                on_update(update)
             continue
 
         try:
@@ -275,6 +281,8 @@ def plan_names(
             )
             plan.failures.append((int(topic["id"]), str(exc)[:200]))
             plan.updates.append(update)
+            if on_update:
+                on_update(update)
             continue
 
         update.update(
@@ -286,6 +294,8 @@ def plan_names(
         )
         topic = {**topic, "name": name, "keywords": keywords}
         plan.updates.append(update)
+        if on_update:
+            on_update(update)
         plan.called += 1
         if delay > 0 and position < len(topics) - 1:
             sleep(delay)
@@ -499,7 +509,20 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
         topic["sample_titles"] = samples.get(topic["id"], [])
 
     namer = None if skip_llm else make_namer(api_key, model)
-    plan = plan_names(topics, namer, skip_llm=skip_llm)
+
+    # Persist each topic as soon as it is named, so an interrupted run keeps
+    # its progress and the next run resumes from the cache.
+    writer = None if dry_run else connect(url)
+
+    def persist(update: Mapping[str, Any]) -> None:
+        if writer is not None:
+            write_names(writer, [update])
+
+    try:
+        plan = plan_names(topics, namer, skip_llm=skip_llm, on_update=persist)
+    finally:
+        if writer is not None:
+            writer.close()
 
     logger.info(
         "naming plan: %d topics | %d to call | %d cached | %d failures | "
@@ -524,9 +547,10 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
         logger.info("dry run — no database writes")
         return 0
 
-    with connect(url) as conn:
-        written = write_names(conn, plan.updates)
-    logger.info("named %d topics (%d LLM calls)", written, plan.called)
+    logger.info(
+        "named %d topics (%d LLM calls, %d kept keyword labels after failures)",
+        len(plan.updates), plan.called, len(plan.failures),
+    )
     return 0
 
 

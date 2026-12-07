@@ -185,6 +185,17 @@ def test_plan_names_calls_only_uncached_topics() -> None:
     assert 2 not in names  # cached topics write nothing
 
 
+def test_plan_names_persists_updates_incrementally() -> None:
+    seen: list[int] = []
+    naming.plan_names(
+        [make_topic(id=1), make_topic(id=2)],
+        lambda t, k: ("Name", "Sentence."),
+        delay=0,
+        on_update=lambda update: seen.append(update["id"]),
+    )
+    assert seen == [1, 2]
+
+
 def test_plan_names_falls_back_when_the_call_fails() -> None:
     def namer(topic, terms):
         raise RuntimeError("Gemini returned HTTP 500")
