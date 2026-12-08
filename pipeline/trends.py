@@ -11,16 +11,24 @@ Partial weeks are excluded, never treated as a drop:
   stops before the week's end (ingest lag, a holiday break). A mid-week cut-off
   would otherwise show every topic as "fading".
 
-Trend score (documented here and in docs/DATA_SCHEMA.md)::
+Weekly totals are not flat: the corpus grew from 2,536 to 3,723 papers per
+week over the first three complete weeks (+47%), so raw counts would mark
+almost every large topic "rising". The score therefore compares **shares of
+that week's papers**, not raw counts — rising means growing faster than arXiv
+as a whole:
 
-    prior  = mean(weekly counts of the earlier complete weeks)
-    latest = count in the latest complete week
-    score  = (latest + PSEUDO_COUNT) / (prior + PSEUDO_COUNT) - 1
+    share(week) = topic papers that week / clustered papers that week
+    prior       = mean(share of the earlier complete weeks)
+    latest      = share in the latest complete week
+    score       = (latest + P) / (prior + P) - 1,   P = pseudo_share
 
-`PSEUDO_COUNT` smooths both sides, so a topic that goes 1 -> 3 papers scores
-+0.33, not +2.0, and a 40 -> 60 topic still clearly rises. A topic with fewer
-than `MIN_TREND_PAPERS` papers in the complete window is not scored: its
-`trend_score` is NULL and its `trend_label` is "too small".
+`PSEUDO_COUNT` smooths both sides exactly as before, converted to a share of
+the average week (`P = PSEUDO_COUNT / mean weekly total`), so a topic going
+1 -> 3 papers in a ~600-paper week is +0.33, not +2.0. Shares use the
+clustered total (papers with a `topic_id`), so the shares of all topics sum to
+1 in every week. A topic with fewer than `MIN_TREND_PAPERS` papers in the
+complete window is not scored: its `trend_score` is NULL and its `trend_label`
+is "too small".
 
 Labels (on the score): `rising` >= +0.25, `fading` <= -0.25, else `stable`.
 
@@ -51,7 +59,7 @@ logger = logging.getLogger("constellate.trends")
 
 # --- Trend configuration ---------------------------------------------------
 MIN_TREND_PAPERS = 20          # below this a topic's score is meaningless
-PSEUDO_COUNT = 5.0             # smoothing on both sides of the ratio
+PSEUDO_COUNT = 5.0             # smoothing, in papers, on both sides of the ratio
 RISING_THRESHOLD = 0.25        # score >= this -> "rising"
 FADING_THRESHOLD = -0.25       # score <= this -> "fading"
 
@@ -138,16 +146,41 @@ def complete_weeks(
     return weeks
 
 
-def compute_trend_score(latest: int, earlier: Sequence[int]) -> float:
-    """Smoothed growth of `latest` over the mean of `earlier` weeks.
+def weekly_shares(
+    counts: Sequence[int], totals: Sequence[int]
+) -> list[float]:
+    """Each week's share of the papers clustered that week (0.0 if empty)."""
+    return [
+        count / total if total else 0.0
+        for count, total in zip(counts, totals)
+    ]
 
-    ``(latest + P) / (mean(earlier) + P) - 1``. An empty `earlier` has no
-    baseline to compare against, so the score is 0.0 (stable).
+
+def pseudo_share(weekly_totals: Sequence[int]) -> float:
+    """`PSEUDO_COUNT` papers expressed as a share of the average week.
+
+    Keeps the smoothing identical in spirit to the count-based score: about
+    five papers' worth of evidence, whatever the corpus size is that week.
+    """
+    if not weekly_totals:
+        return 0.0
+    mean_total = sum(weekly_totals) / len(weekly_totals)
+    return PSEUDO_COUNT / mean_total if mean_total else 0.0
+
+
+def compute_trend_score(
+    latest: float, earlier: Sequence[float], pseudo: float = 0.0
+) -> float:
+    """Smoothed growth of `latest` over the mean of the `earlier` weeks.
+
+    ``(latest + pseudo) / (mean(earlier) + pseudo) - 1``, applied to shares of
+the week's papers. An empty `earlier` has no baseline to compare against, so
+the score is 0.0 (stable).
     """
     if not earlier:
         return 0.0
     prior = sum(earlier) / len(earlier)
-    return (latest + PSEUDO_COUNT) / (prior + PSEUDO_COUNT) - 1.0
+    return (latest + pseudo) / (prior + pseudo) - 1.0
 
 
 def trend_label(total_papers: int, score: float | None) -> str:
@@ -168,6 +201,7 @@ class TopicTrend:
     topic_id: int
     name: str = ""
     counts: list[int] = field(default_factory=list)  # aligned with the weeks
+    shares: list[float] = field(default_factory=list)  # same alignment
     total: int = 0
     score: float | None = None
     label: str = LABEL_TOO_SMALL
@@ -175,6 +209,10 @@ class TopicTrend:
     @property
     def latest(self) -> int:
         return self.counts[-1] if self.counts else 0
+
+    @property
+    def latest_share(self) -> float:
+        return self.shares[-1] if self.shares else 0.0
 
     @property
     def earlier(self) -> list[int]:
@@ -195,19 +233,26 @@ def build_trends(
     a stale score from a previous run.
     """
     bucket = bucket_weekly(rows)
+    totals: dict[date, int] = {}
+    for (_, week), count in bucket.items():
+        totals[week] = totals.get(week, 0) + count
+    weekly_totals = [totals.get(week, 0) for week in weeks]
+    smoothing = pseudo_share(weekly_totals)
     results: list[TopicTrend] = []
 
     for topic_id, name in sorted(topic_names.items(), key=lambda kv: kv[0]):
         counts = [bucket.get((topic_id, week), 0) for week in weeks]
+        shares = weekly_shares(counts, weekly_totals)
         total = sum(counts)
         score: float | None = None
         if weeks and total >= min_papers:
-            score = compute_trend_score(counts[-1], counts[:-1])
+            score = compute_trend_score(shares[-1], shares[:-1], smoothing)
         results.append(
             TopicTrend(
                 topic_id=topic_id,
                 name=name or f"topic {topic_id}",
                 counts=counts,
+                shares=shares,
                 total=total,
                 score=score,
                 label=trend_label(total, score),
@@ -225,17 +270,27 @@ def format_preview(
     fading = sorted(scored, key=lambda r: (r.score, -r.total))[:top]
     too_small = [r for r in results if r.label == LABEL_TOO_SMALL]
 
-    def series(counts: Sequence[int]) -> str:
+    def series(counts: Sequence[int], shares: Sequence[float]) -> str:
         return " ".join(
-            f"{week.strftime('%m-%d')}:{count}" for week, count in zip(weeks, counts)
+            f"{week.strftime('%m-%d')}:{count}({share:.1%})"
+            for week, count, share in zip(weeks, counts, shares)
         )
 
+    totals = [sum(r.counts[i] for r in results) for i in range(len(weeks))]
     lines = [
         f"Constellate trends — {len(weeks)} complete weeks "
-        f"({weeks[0].isoformat()} … {weeks[-1].isoformat()})"
+        f"({weeks[0].isoformat()} … {weeks[-1].isoformat()}), share-based"
         if weeks
         else "Constellate trends — no complete weeks"
     ]
+    if totals:
+        lines.append(
+            "weekly clustered totals: "
+            + " ".join(
+                f"{week.strftime('%m-%d')}:{total}"
+                for week, total in zip(weeks, totals)
+            )
+        )
     lines.append(
         f"topics: {len(results)} | scored: {len(scored)} | "
         f"too small (< {MIN_TREND_PAPERS} papers): {len(too_small)}"
@@ -249,7 +304,7 @@ def format_preview(
         for trend in items:
             lines.append(
                 f"  {trend.score:+.2f}  {trend.name}  "
-                f"[total {trend.total}]  {series(trend.counts)}"
+                f"[total {trend.total}]  {series(trend.counts, trend.shares)}"
             )
     return "\n".join(lines)
 
