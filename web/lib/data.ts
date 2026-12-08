@@ -76,8 +76,10 @@ let mapData: Promise<MapData> | null = null;
 /** Load topics, every mapped paper and the weekly series (cached). */
 export function loadMapData(): Promise<MapData> {
   if (!mapData) {
-    const supabase = supabaseClient();
     mapData = (async () => {
+      // Inside the promise on purpose: a missing env var must reject the load
+      // (shown by the page's error state) rather than throw out of useEffect.
+      const supabase = supabaseClient();
       const [points, topics, weekly] = await Promise.all([
         fetchPoints(supabase),
         fetchTopics(supabase),
