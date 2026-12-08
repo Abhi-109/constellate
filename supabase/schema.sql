@@ -127,11 +127,28 @@ create table if not exists user_interests (
 );
 
 -- ----------------------------------------------------------------------------
+-- Full-text search (Stage 5): the star-map search box.
+-- A stored generated column keeps the tsvector in sync with title/abstract.
+-- to_tsvector(regconfig, text) is immutable, so it is allowed in a generated
+-- column. The GIN index makes search_papers() a index scan, not a table scan.
+-- ----------------------------------------------------------------------------
+alter table papers add column if not exists search_vector tsvector
+  generated always as (
+    to_tsvector(
+      'english',
+      coalesce(title, '') || ' ' || coalesce(abstract, '')
+    )
+  ) stored;
+
+create index if not exists papers_search_vector_idx
+  on papers using gin (search_vector);
+
+-- ----------------------------------------------------------------------------
 -- Row Level Security — enabled on every table.
 -- The pipeline writes with the service_role key, which bypasses RLS.
--- No policies are defined yet: anon/authenticated have no access until the
--- star-map (Stage 5) decides whether to use a read-only policy or server-side
--- fetching. Add policies here when that stage lands.
+-- Stage 5 gives the public (anon) role read-only access to exactly three
+-- things: `topics`, `topic_weekly` and the `papers_public` view. Everything
+-- else — `papers` (embeddings), `user_interests` — stays closed.
 -- ----------------------------------------------------------------------------
 alter table papers enable row level security;
 alter table topics enable row level security;
@@ -142,12 +159,117 @@ alter table user_interests enable row level security;
 -- Grants — the pipeline connects as service_role, which bypasses RLS but still
 -- needs table privileges (Supabase's default privileges do not always apply to
 -- tables created from the SQL editor). Idempotent.
--- No grants for anon/authenticated yet: RLS has no policies, so they get no
--- access. Stage 5 decides read access for the star-map.
 -- ----------------------------------------------------------------------------
 grant usage on schema public to service_role;
 grant select, insert, update, delete on all tables in schema public to service_role;
 grant usage, select on all sequences in schema public to service_role;
+
+-- ----------------------------------------------------------------------------
+-- Stage 5 — public read access for the star-map.
+-- The web app ships a publishable (anon) key in the browser, so this role is
+-- untrusted: read-only, and only over data that is safe to publish.
+-- Every statement is idempotent (revoke/grant/create or replace/drop policy).
+-- ----------------------------------------------------------------------------
+grant usage on schema public to anon, authenticated;
+
+-- anon/authenticated may never write, anywhere. Supabase's default privileges
+-- grant broad table access to these roles and rely on RLS; privileges are
+-- revoked explicitly so the grant is the boundary too, not just the policy.
+revoke all on all tables in schema public from anon, authenticated;
+revoke all on all sequences in schema public from anon, authenticated;
+revoke select on papers from anon, authenticated;
+revoke select on user_interests from anon, authenticated;
+
+-- Future tables start closed as well (the pipeline's own role is unaffected).
+alter default privileges in schema public
+  revoke all on tables from anon, authenticated;
+
+-- The only readable tables.
+grant select on topics to anon, authenticated;
+grant select on topic_weekly to anon, authenticated;
+
+drop policy if exists topics_public_read on topics;
+create policy topics_public_read on topics
+  for select to anon, authenticated using (true);
+
+drop policy if exists topic_weekly_public_read on topic_weekly;
+create policy topic_weekly_public_read on topic_weekly
+  for select to anon, authenticated using (true);
+
+-- The star-map's paper feed: every column it needs, none of the embeddings.
+-- The view runs with its owner's rights (the table owner is not subject to RLS
+-- unless FORCE ROW LEVEL SECURITY is set) and `papers` itself is NOT granted
+-- to anon, so the column list here is the whole public surface. It is a view,
+-- and only SELECT is granted on it, so it cannot be written through.
+create or replace view papers_public as
+select
+  id,
+  title,
+  abstract,
+  authors,
+  primary_category,
+  published_at,
+  url,
+  topic_id,
+  map_x,
+  map_y
+from papers;
+
+comment on view papers_public is
+  'Public read-only projection of papers for the Constellate star-map (no embeddings).';
+
+revoke all on papers_public from anon, authenticated;
+grant select on papers_public to anon, authenticated;
+
+-- Ranked full-text search used by the search box. SECURITY DEFINER so it can
+-- read `papers.search_vector` (not granted to anon), but it only ever returns
+-- the papers_public columns plus a rank. `search_path` is pinned to public so
+-- the definer rights cannot be redirected to another schema.
+create or replace function search_papers(query text, max_results integer default 20)
+returns table (
+  id                text,
+  title             text,
+  abstract          text,
+  authors           text[],
+  primary_category  text,
+  published_at      timestamptz,
+  url               text,
+  topic_id          bigint,
+  map_x             double precision,
+  map_y             double precision,
+  rank              real
+)
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  with q as (select websearch_to_tsquery('english', query) as tsq)
+  select
+    pp.id,
+    pp.title,
+    pp.abstract,
+    pp.authors,
+    pp.primary_category,
+    pp.published_at,
+    pp.url,
+    pp.topic_id,
+    pp.map_x,
+    pp.map_y,
+    ts_rank(p.search_vector, q.tsq) as rank
+  from papers_public pp
+  join papers p on p.id = pp.id
+  cross join q
+  where p.search_vector @@ q.tsq
+  order by rank desc, pp.published_at desc
+  limit least(greatest(coalesce(max_results, 20), 1), 100)
+$$;
+
+comment on function search_papers(text, integer) is
+  'Ranked full-text search over papers_public; returns at most 100 rows.';
+
+revoke all on function search_papers(text, integer) from public;
+grant execute on function search_papers(text, integer) to anon, authenticated;
 
 -- Keep updated_at honest on manual edits (ingest sets it explicitly).
 create or replace function set_updated_at() returns trigger as $$
