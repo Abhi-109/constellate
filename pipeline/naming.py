@@ -17,6 +17,13 @@ HTTP 429 that outlives the retries, or invalid JSON all leave the keyword label
 in place. 429s are retried with exponential backoff, and calls are spaced by
 `CALL_DELAY_SECONDS` to stay inside the free-tier rate limit.
 
+Names are unique. When a generated name is already used by another topic, it
+is re-requested once with the conflicting name as context; if the model still
+returns a clash, the name is deterministically disambiguated with a keyword
+suffix (`"Medical Imaging and Reconstruction (segmentation)"`) and finally a
+number. Existing duplicate names are repaired on the next run: every topic but
+the largest in a duplicate group is renamed.
+
 After naming, sibling topics (same `parent_topic_id`) whose new names are
 near-identical are printed so they can be disambiguated on the next run.
 
@@ -76,6 +83,11 @@ SIBLING_SIMILARITY = 0.8         # difflib ratio to report as near-identical
 NameFn = Callable[[Mapping[str, Any], Sequence[str]], tuple[str, str]]
 
 
+def normalise_name(name: str) -> str:
+    """Comparison key for name uniqueness: case and spacing insensitive."""
+    return " ".join(str(name or "").split()).casefold()
+
+
 class QuotaExhausted(RuntimeError):
     """The free-tier daily quota is gone; retrying today cannot help."""
 
@@ -114,10 +126,13 @@ def topic_keywords(topic: Mapping[str, Any]) -> list[str]:
 def needs_naming(topic: Mapping[str, Any], new_keywords: Sequence[str]) -> bool:
     """Should this topic be sent to the LLM at all?
 
-    Yes when it has no LLM name yet, or when its keywords changed a lot since
-    the name was generated. A hash match means nothing changed; a different
-    hash with enough keyword overlap is a normal weekly drift, not a rename.
+    Yes when it has no LLM name yet, when it is being renamed to resolve a
+duplicate, or when its keywords changed a lot since the name was generated.
+    A hash match means nothing changed; a different hash with enough keyword
+    overlap is a normal weekly drift, not a rename.
     """
+    if topic.get("force_naming"):
+        return True
     if topic.get("name_source") != "llm":
         return True
     stored_hash = topic.get("keywords_hash")
@@ -129,10 +144,56 @@ def needs_naming(topic: Mapping[str, Any], new_keywords: Sequence[str]) -> bool:
     return keyword_overlap(old_keywords, new_keywords) < KEYWORD_CHANGE_THRESHOLD
 
 
+def duplicate_llm_names(
+    topics: Iterable[Mapping[str, Any]],
+) -> list[tuple[str, list[Mapping[str, Any]]]]:
+    """Groups of topics that currently share a name (LLM names only).
+
+    Returns `(name, topics)` for every group with more than one member, sorted
+    by name. Used to repair duplicates left by earlier runs.
+    """
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for topic in topics:
+        name = str(topic.get("name") or "")
+        if topic.get("name_source") != "llm" or not name:
+            continue
+        groups.setdefault(normalise_name(name), []).append(topic)
+    duplicates = [
+        (str(group[0].get("name") or ""), group)
+        for group in groups.values()
+        if len(group) > 1
+    ]
+    duplicates.sort(key=lambda item: item[0].lower())
+    return duplicates
+
+
+def disambiguate(
+    name: str, topic: Mapping[str, Any], taken: Iterable[str]
+) -> str:
+    """A guaranteed-unique variant of `name` for `topic`.
+
+    Tries the topic's own keywords first (`"Name (segmentation)"`), then
+    `"Name (2)"`, `"Name (3)"` … — deterministic, so tests are stable.
+    """
+    used = {normalise_name(item) for item in taken}
+    base = " ".join(str(name).split())
+    for keyword in topic_keywords(topic)[:3]:
+        candidate = f"{base} ({keyword})"[:MAX_NAME_CHARS]
+        if normalise_name(candidate) not in used:
+            return candidate
+    suffix = 2
+    while True:
+        candidate = f"{base} ({suffix})"[:MAX_NAME_CHARS]
+        if normalise_name(candidate) not in used:
+            return candidate
+        suffix += 1
+
+
 def build_prompt(
     keywords: Sequence[str],
     sample_titles: Sequence[str],
     parent_name: str | None = None,
+    avoid_name: str | None = None,
 ) -> str:
     """The instruction sent to Gemini. JSON out, short honest names."""
     keyword_line = ", ".join(keywords) if keywords else "(none)"
@@ -144,12 +205,18 @@ def build_prompt(
         if parent_name
         else ""
     )
+    avoid_line = (
+        f'\nThe name "{avoid_name}" is already taken by a different topic. '
+        "Pick a clearly different name that still describes these papers.\n"
+        if avoid_name
+        else ""
+    )
     return (
         "You name research topics in a map of arXiv papers (cs.LG, cs.CL, "
         "cs.CV, cs.AI).\n"
         f"Keywords from the topic's papers: {keyword_line}\n"
         f"Sample paper titles:\n{titles}\n"
-        f"{parent_line}\n"
+        f"{parent_line}{avoid_line}\n"
         "Respond with JSON only, no markdown, in this shape:\n"
         '{"name": "...", "description": "..."}\n'
         "Rules:\n"
@@ -230,6 +297,8 @@ class NamingPlan:
     called: int = 0
     processed: int = 0
     quota_exhausted: bool = False
+    duplicate_retries: int = 0
+    disambiguated: int = 0
 
 
 def plan_names(
@@ -240,6 +309,7 @@ def plan_names(
     delay: float = CALL_DELAY_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
     on_update: Callable[[Mapping[str, Any]], None] | None = None,
+    taken_names: Iterable[str] = (),
 ) -> NamingPlan:
     """Decide and (unless skipped) fetch a name for every topic.
 
@@ -247,8 +317,13 @@ def plan_names(
     is logged and the keyword label is kept. When given, `on_update` is called
     for each result so a long run can persist incrementally and resume after
     an interruption (cached topics are skipped next time).
+
+    `taken_names` are names already in use by topics this run will not rename;
+    a generated name that collides with one is re-requested once (the clash is
+    passed to the namer as `topic["avoid_name"]`) and then disambiguated.
     """
     plan = NamingPlan()
+    taken = {normalise_name(name) for name in taken_names if str(name or "").strip()}
     for position, topic in enumerate(topics):
         plan.processed = position + 1
         keywords = topic_keywords(topic)
@@ -281,6 +356,34 @@ def plan_names(
             name, description = namer(topic, keywords)
             if not name or not description:
                 raise ValueError("empty name or description")
+            if normalise_name(name) in taken:
+                plan.duplicate_retries += 1
+                logger.info(
+                    "topic %s got the already-used name %r — re-requesting",
+                    topic["id"], name,
+                )
+                try:
+                    retry_name, retry_description = namer(
+                        {**topic, "avoid_name": name}, keywords
+                    )
+                    if retry_name and retry_description:
+                        name, description = retry_name, retry_description
+                except QuotaExhausted:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — keep the first name
+                    logger.info(
+                        "re-request for topic %s failed (%s) — disambiguating",
+                        topic["id"], exc,
+                    )
+            if normalise_name(name) in taken:
+                original = name
+                name = disambiguate(name, {**topic, "keywords": keywords}, taken)
+                plan.disambiguated += 1
+                logger.info(
+                    "topic %s still clashed after a retry: %r -> %r",
+                    topic["id"], original, name,
+                )
+            taken.add(normalise_name(name))
         except QuotaExhausted as exc:
             # Not transient: stop calling and leave the rest unnamed for a
             # later run instead of burning retries on every remaining topic.
@@ -344,6 +447,7 @@ def call_gemini(
     parent_name: str | None,
     *,
     api_key: str,
+    avoid_name: str | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
     client: httpx.Client | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -353,7 +457,7 @@ def call_gemini(
     The API key travels in a header, never the URL, so it cannot leak into an
     exception message or an access log we print.
     """
-    prompt = build_prompt(keywords, sample_titles, parent_name)
+    prompt = build_prompt(keywords, sample_titles, parent_name, avoid_name)
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -426,6 +530,7 @@ def make_namer(
             topic.get("sample_titles") or [],
             topic.get("parent_name"),
             api_key=api_key,
+            avoid_name=topic.get("avoid_name"),
             model=model,
             client=client,
         )
@@ -444,7 +549,7 @@ def load_topics(conn: Any) -> list[dict[str, Any]]:
         cur.execute(
             """
             select t.id, t.name, t.keywords, t.keywords_hash, t.name_source,
-                   t.parent_topic_id, parent.name
+                   t.parent_topic_id, parent.name, t.paper_count
             from topics t
             left join topics parent on parent.id = t.parent_topic_id
             order by t.id
@@ -460,6 +565,7 @@ def load_topics(conn: Any) -> list[dict[str, Any]]:
             "name_source": row[4],
             "parent_topic_id": row[5],
             "parent_name": row[6],
+            "paper_count": int(row[7] or 0),
         }
         for row in rows
     ]
@@ -530,6 +636,26 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
     for topic in topics:
         topic["sample_titles"] = samples.get(topic["id"], [])
 
+    # Repair duplicate names left by earlier runs: the largest topic keeps the
+    # name, every other member of the group is renamed.
+    renamed: list[int] = []
+    for name, group in duplicate_llm_names(topics):
+        keeper = max(group, key=lambda item: (item.get("paper_count") or 0, -item["id"]))
+        logger.info(
+            "duplicate name %r on topics %s — keeping topic %s, renaming the rest",
+            name, [item["id"] for item in group], keeper["id"],
+        )
+        for topic in group:
+            if topic is not keeper:
+                topic["force_naming"] = True
+                renamed.append(topic["id"])
+
+    # Names that this run will not change, so a new name must avoid them.
+    taken = [
+        topic["name"] for topic in topics
+        if topic["id"] not in renamed and topic.get("name")
+    ]
+
     namer = None if skip_llm else make_namer(api_key, model)
 
     # Persist each topic as soon as it is named, so an interrupted run keeps
@@ -541,7 +667,38 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
             write_names(writer, [update])
 
     try:
-        plan = plan_names(topics, namer, skip_llm=skip_llm, on_update=persist)
+        plan = plan_names(
+            topics, namer, skip_llm=skip_llm, on_update=persist, taken_names=taken
+        )
+
+        # Apply in memory so the uniqueness and sibling checks see the result.
+        final = {topic["id"]: dict(topic) for topic in topics}
+        for update in plan.updates:
+            final[update["id"]].update(update)
+
+        # Last line of defence: even with no key, a spent quota or a failure,
+        # no two topics may keep the same name.
+        used: set[str] = set()
+        for topic in sorted(
+            final.values(), key=lambda item: (-(item.get("paper_count") or 0), item["id"])
+        ):
+            current = str(topic.get("name") or "")
+            key = normalise_name(current)
+            if not key:
+                continue
+            if key in used:
+                unique = disambiguate(current, topic, used)
+                fix = {"id": topic["id"], "name": unique}
+                logger.info(
+                    "duplicate name %r -> %r for topic %s",
+                    current, unique, topic["id"],
+                )
+                topic["name"] = unique
+                plan.updates.append(fix)
+                plan.disambiguated += 1
+                persist(fix)
+                key = normalise_name(unique)
+            used.add(key)
     finally:
         if writer is not None:
             writer.close()
@@ -559,10 +716,12 @@ def run(*, dry_run: bool = False, skip_llm: bool = False) -> int:
             len(topics) - plan.processed,
         )
 
-    # Apply in memory so the sibling check sees the final names.
-    final = {topic["id"]: dict(topic) for topic in topics}
-    for update in plan.updates:
-        final[update["id"]].update(update)
+    if plan.duplicate_retries or plan.disambiguated:
+        logger.info(
+            "uniqueness: %d duplicate retries, %d names disambiguated",
+            plan.duplicate_retries, plan.disambiguated,
+        )
+
     pairs = near_identical_pairs(final.values())
     if pairs:
         logger.info("sibling topics with near-identical names:")

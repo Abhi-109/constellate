@@ -65,6 +65,11 @@ def test_topic_keywords_falls_back_to_legacy_name() -> None:
     assert naming.topic_keywords(topic) == ["ehr", "icu", "medication", "sepsis"]
 
 
+def test_build_prompt_includes_the_name_to_avoid() -> None:
+    prompt = naming.build_prompt(["crystal"], ["A title"], avoid_name="Taken Name")
+    assert '"Taken Name" is already taken' in prompt
+
+
 def test_build_prompt_includes_context_and_sibling_rule() -> None:
     prompt = naming.build_prompt(
         ["crystal", "protein"], ["A title", "B title"], "Materials Science"
@@ -241,6 +246,84 @@ def test_plan_names_keeps_llm_name_on_small_drift() -> None:
     assert plan.called == 0
     assert "name" not in plan.updates[0]
     assert plan.updates[0]["keywords_hash"] == naming.keywords_hash(topic["keywords"])
+
+
+# --- Unique names ----------------------------------------------------------
+
+
+def test_normalise_name_ignores_case_and_spacing() -> None:
+    assert naming.normalise_name("  Medical   Imaging ") == "medical imaging"
+
+
+def test_duplicate_llm_names_groups_only_llm_named_topics() -> None:
+    topics = [
+        make_topic(id=1, name="Same Name", name_source="llm"),
+        make_topic(id=2, name="Same  name", name_source="llm"),
+        make_topic(id=3, name="Unique", name_source="llm"),
+        make_topic(id=4, name="Same Name", name_source="keywords"),
+    ]
+    groups = naming.duplicate_llm_names(topics)
+    assert len(groups) == 1
+    assert groups[0][0] == "Same Name"
+    assert [topic["id"] for topic in groups[0][1]] == [1, 2]
+
+
+def test_needs_naming_honours_force_rename() -> None:
+    topic = make_topic(
+        name_source="llm",
+        keywords=["crystal"],
+        keywords_hash=naming.keywords_hash(["crystal"]),
+        force_naming=True,
+    )
+    assert naming.needs_naming(topic, ["crystal"]) is True
+
+
+def test_disambiguate_prefers_a_keyword_suffix() -> None:
+    topic = make_topic(keywords=["segmentation", "mri"])
+    name = naming.disambiguate("Medical Imaging", topic, {"medical imaging"})
+    assert name == "Medical Imaging (segmentation)"
+
+
+def test_disambiguate_falls_back_to_numbers() -> None:
+    topic = make_topic(keywords=[], name="")
+    taken = {"medical imaging", "medical imaging (2)"}
+    assert naming.disambiguate("Medical Imaging", topic, taken) == "Medical Imaging (3)"
+
+
+def test_plan_names_rerrequests_a_duplicate_with_context() -> None:
+    seen: list[str | None] = []
+
+    def namer(topic, terms):
+        seen.append(topic.get("avoid_name"))
+        if topic.get("avoid_name"):
+            return "Crystal Lattice Design", "Designing crystal lattices."
+        return "Crystal Structure Prediction", "Predicting crystals."
+
+    plan = naming.plan_names(
+        [make_topic()], namer, delay=0,
+        taken_names=["Crystal Structure Prediction"],
+    )
+    assert seen == [None, "Crystal Structure Prediction"]
+    assert plan.duplicate_retries == 1
+    assert plan.updates[0]["name"] == "Crystal Lattice Design"
+
+
+def test_plan_names_disambiguates_when_the_retry_also_clashes() -> None:
+    plan = naming.plan_names(
+        [make_topic()], lambda t, k: ("Same Name", "Sentence."), delay=0,
+        taken_names=["Same Name"],
+    )
+    assert plan.updates[0]["name"] == "Same Name (crystal)"
+    assert plan.disambiguated == 1
+
+
+def test_plan_names_keeps_names_unique_across_topics() -> None:
+    topics = [make_topic(id=1), make_topic(id=2, keywords=["protein"])]
+    plan = naming.plan_names(topics, lambda t, k: ("Same Name", "Sentence."), delay=0)
+    names = [update["name"] for update in plan.updates if "name" in update]
+    assert names[0] == "Same Name"
+    assert names[1] != "Same Name"
+    assert len(set(naming.normalise_name(n) for n in names)) == 2
 
 
 # --- call_gemini -----------------------------------------------------------
