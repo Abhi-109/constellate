@@ -195,17 +195,20 @@ export const StarMap = forwardRef<StarMapHandle, StarMapProps>(function StarMap(
       if (x < -40 || x > width + 40 || y < -40 || y > height + 40) continue;
       candidates.push({ id: topicId, name: visual.name, count: visual.count, x, y });
     }
+    // Measure with the real font: the glyph estimate under-counts bold text,
+    // which used to let neighbouring labels paint over each other.
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.font = `600 ${fontSize}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
     const labels = layoutLabels(candidates, {
       width,
       height,
       fontSize,
       budget,
+      measure: (text) => context.measureText(text).width,
     });
     labelsRef.current = labels;
 
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.font = `600 ${fontSize}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
     for (const label of labels) {
       const visual = latest.visuals.get(label.id);
       if (!visual) continue;

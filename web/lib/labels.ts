@@ -31,6 +31,11 @@ export interface LayoutOptions {
   budget: number;
   /** Space kept between neighbouring labels, in pixels. */
   gap?: number;
+  /**
+   * Real text width in pixels. Canvas callers should pass `measureText`, since
+   * the glyph estimate can under-count bold text and let labels collide.
+   */
+  measure?: (text: string) => number;
 }
 
 /** Average glyph width as a fraction of the font size, for a quick estimate. */
@@ -71,7 +76,7 @@ export function layoutLabels(
   candidates: readonly LabelCandidate[],
   options: LayoutOptions,
 ): PlacedLabel[] {
-  const { width, height, fontSize, budget } = options;
+  const { width, height, fontSize, budget, measure } = options;
   const gap = options.gap ?? 4;
   const limit = Math.min(budget, Number.isFinite(budget) ? budget : Infinity);
   if (limit <= 0) return [];
@@ -83,7 +88,8 @@ export function layoutLabels(
 
   for (const candidate of ordered) {
     if (placed.length >= limit) break;
-    const textWidth = candidate.name.length * fontSize * GLYPH_RATIO;
+    const textWidth =
+      measure?.(candidate.name) ?? candidate.name.length * fontSize * GLYPH_RATIO;
     const labelHeight = fontSize * 1.35;
     const left = candidate.x - textWidth / 2;
     const top = candidate.y - labelHeight / 2;

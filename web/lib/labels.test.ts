@@ -67,6 +67,15 @@ describe("layoutLabels", () => {
   it("places nothing with a zero budget", () => {
     expect(layoutLabels([candidate()], { ...options, budget: 0 })).toEqual([]);
   });
+
+  it("reserves the measured text width, not the glyph estimate", () => {
+    const pair = [
+      candidate({ id: 1, name: "Topic", count: 20, x: 300 }),
+      candidate({ id: 2, name: "Topic", count: 10, x: 340 }),
+    ];
+    expect(layoutLabels(pair, options)).toHaveLength(2);
+    expect(layoutLabels(pair, { ...options, measure: () => 60 })).toHaveLength(1);
+  });
 });
 
 describe("labelAt", () => {
