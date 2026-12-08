@@ -25,7 +25,8 @@ interactive star-map. An LLM sends a weekly digest matched to your interests.
 | Trends (Stage 4) | SQL (`psycopg`) + Python scoring | Cheap, fully free |
 | LLM topic names (Stage 4) | Gemini free API via plain `httpx` | No SDK dependency; free tier |
 | Migrations (Stage 4) | `psycopg` + idempotent `schema.sql` | One transaction, no manual SQL editor |
-| Frontend (Stage 5) | Next.js on Vercel | Free tier, React ecosystem |
+| Frontend (Stage 5) | Next.js App Router + TS, canvas + `d3-zoom` | Free tier on Vercel; 12.5k points need canvas, not SVG |
+| Public read access (Stage 5) | RLS policies + `papers_public` view + `search_papers` RPC | Publishable key only; embeddings stay private |
 | LLM (Stage 6) | Gemini **or** Groq free API | Free tiers only |
 | Delivery (Stage 6) | Telegram Bot API | Free |
 | CI/CD | GitHub Actions | Free for public repos |
@@ -48,11 +49,15 @@ constellate/
 │   ├── migrate.py         # applies supabase/schema.sql (psycopg, 1 txn)
 │   ├── db.py              # SUPABASE_DB_URL → psycopg connection
 │   └── tests/             # pytest tests (no network, no DB)
-├── web/                   # Next.js frontend (Stage 5)
+├── web/                   # Next.js star-map (Stage 5)
+│   ├── app/               # App Router page, layout, night-sky theme
+│   ├── components/        # canvas map, panels, search, filters, header
+│   ├── lib/               # Supabase client, paged loading, pure helpers + tests
+│   └── .env.example       # NEXT_PUBLIC_SUPABASE_URL / _PUBLISHABLE_KEY
 ├── docs/                  # PRD, architecture, data schema
 ├── supabase/
 │   └── schema.sql         # full DB schema, idempotent, applied by migrate.py
-└── .github/workflows/     # daily ingest, weekly cluster/trends/naming, migrate
+└── .github/workflows/     # ingest/cluster/migrate schedules + web CI
 ```
 
 ## Coding conventions
@@ -94,7 +99,7 @@ constellate/
 | 2 | Embed | Vectorise abstracts into `papers.embedding vector(384)` | ✅ complete |
 | 3 | Cluster | UMAP + HDBSCAN → `topics`, link papers | ✅ complete |
 | 4 | Trends + LLM names | Weekly trend scores, Gemini topic names, auto migrations | ✅ complete |
-| 5 | Map UI | Next.js interactive star-map on Vercel | ⬜ not started |
+| 5 | Map UI | Next.js interactive star-map on Vercel | ✅ complete |
 | 6 | Digest + Telegram | Weekly LLM digest via Gemini/Groq → Telegram | ⬜ not started |
 | 7 | Polish and deploy | Docs, README polish, end-to-end deploy check | ⬜ not started |
 
@@ -102,7 +107,7 @@ Rules: stages are done **in order**; do not start stage *N+1* until the user say
 
 ## Current status
 
-**Stage 4 — complete. Stage 5 — not started (waiting for the user's go-ahead).**
+**Stage 5 — complete. Stage 6 — not started (waiting for the user's go-ahead).**
 
 Done:
 
@@ -257,14 +262,63 @@ Done:
     **never overwrites an LLM name** on later runs.
   - Weekly workflow runs tests → migrate → embed → cluster → trends → naming
     with `GEMINI_API_KEY` / `SUPABASE_DB_URL` passed from secrets.
+- **Stage 5 — Map UI + public read access**
+  - **Trend fairness (live check):** weekly clustered totals were 1,618 →
+    2,108 → 2,413 (**+49%**, and +47% over all papers), well past the 15%
+    threshold, so `trend_score` now compares each topic's **share of that
+    week's papers**: `(latest_share + P) / (prior_share + P) - 1` with
+    `P = 5 / mean weekly total`. Same ±0.25 thresholds, same 20-paper minimum,
+    same complete-week rules. Live result: **21 rising / 23 fading / 23
+    stable / 81 too small** (was 47/8/53/81, mostly corpus growth). `--dry-run`
+    now prints each week's share next to the count.
+  - **Unique names:** a generated name already in use is re-requested once
+    with the clash as context (`avoid_name` in the prompt); if it still
+    clashes it is deterministically disambiguated (`"<name> (<keyword>)"`, then
+    `(2)`, `(3)`…). Existing duplicates are repaired on the next naming run
+    (largest topic keeps the name), and a final pass guarantees uniqueness even
+    with no API key. Live fix: topic 17 became **"Medical Imaging and
+    Reconstruction (ct)"**; Gemini's daily quota was still spent, so the
+    deterministic path did it.
+  - **RLS read boundary** (`schema.sql`, idempotent): policies
+    `topics_public_read` and `topic_weekly_public_read` for `anon`;
+    `papers_public` view (id, title, abstract, authors, primary_category,
+    published_at, url, topic_id, map_x, map_y — no embedding, no
+    search_vector); `revoke all` on every table/sequence for
+    anon/authenticated plus `alter default privileges` so future tables start
+    closed. `user_interests` and `papers` stay unreadable. The view runs as its
+    owner and `papers` is not granted, so its column list is the whole public
+    surface.
+  - **Search:** generated `papers.search_vector tsvector` + GIN index, and
+    `search_papers(query, max_results)` — `stable`, `security definer`, search
+    path pinned, returns the public columns + `rank`, capped at 100 rows.
+  - **Verified live as the `anon` role:** `papers_public` 12,555 rows, `topics`
+    189, `topic_weekly` 567, `search_papers('diffusion models', 10)` = 10 hits;
+    `papers`, `user_interests` select and all insert/update/delete attempts
+    were denied by privilege. Migration: **55 statements, one transaction**.
+  - **Web app (`web/`):** Next.js 15 App Router + TS, publishable key only.
+    Paged `papers_public` fetch (1000/row pages, ~13 requests) cached in a
+    module promise; topics + topic_weekly in single requests. Canvas rendering
+    with `d3-zoom` (pan/pinch/wheel), stars batched by topic + twinkle phase,
+    unclustered papers one faint group, optional twinkle (off under
+    `prefers-reduced-motion`). Zoom-dependent labels (~18 zoomed out → 110 in)
+    with greedy collision avoidance and parent-hue families. Paper panel,
+    topic panel (description, trend + sparkline, latest papers), trending
+    panel with fly-to, `search_papers` search box, date-range + primary-category
+    filters, header with tagline/GitHub/last-updated, loading + error states,
+    keyboard-operable canvas (arrows/+/-/0) and reduced-motion support.
+  - **Web checks:** `vitest` 24 tests on the pure data-shaping and label
+    collision logic; `npm run lint` / `npm run typecheck` clean;
+    `npm run build` succeeds (196 kB first load). `.github/workflows/web.yml`
+    runs install → lint → typecheck → test on `web/**` changes.
 - **Housekeeping:** commits pushed to `origin/main` with GitHub noreply emails
   (after GH007 blocked the push); real credentials live only in git-ignored
   `.env` — a secret was caught in `.env.example` and removed before any push.
   User's untracked `docs/assets/*.svg` work left untouched.
 
-**Test suite:** 198 passing (67 ingest + 21 embed + 47 cluster + 20 trends +
-29 naming + 14 migrate), no network/DB in tests (Gemini and psycopg are
-mocked). The split tests use synthetic blobs; because HDBSCAN with
+**Test suite:** 213 Python tests passing (67 ingest + 21 embed + 47 cluster +
+28 trends + 36 naming + 14 migrate), no network/DB in tests (Gemini and
+psycopg are mocked). **24 web tests** (18 data shaping + 6 labels) run with
+`npx vitest`; lint, typecheck and `next build` are clean. 237 total. The split tests use synthetic blobs; because HDBSCAN with
 `min_samples=3` shatters almost any blob, the "single blob does not split" case
 stubs the clusterer instead of relying on a lucky dataset.
 
@@ -273,8 +327,15 @@ stubs the clusterer instead of relying on a lucky dataset.
 1. GitHub Secrets `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
    `SUPABASE_DB_URL` and `GEMINI_API_KEY` (repo → Settings → Secrets and
    variables → Actions) — without them the scheduled Actions fail.
-2. Nothing else: `topics.parent_topic_id` and the Stage 4 columns/table are
-   applied by `python -m pipeline.migrate` (run automatically by the workflows).
+2. Nothing else in the database: Stage 5's policies, view, search column and
+   RPC are applied by `python -m pipeline.migrate` (run automatically by the
+   workflows).
+3. **Vercel (not done — user asked not to deploy):** import the repo, set
+   **Root Directory** to `web`, add `NEXT_PUBLIC_SUPABASE_URL` and
+   `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (the anon/publishable key — never the
+   service key) for Production and Preview.
+4. For local web runs, `web/.env.local` needs the same two values
+   (`web/.env.example`). No publishable key is stored in this repo.
 
 **Stage 3 tuning (live):** `--min-samples` / `--umap-neighbors` flags added.
 On 12,555 papers, `min_cluster_size=15 min_samples=3` gave **160 clusters,
@@ -296,4 +357,5 @@ re-name cannot always finish in one day; the cache + incremental writes make
 the next run continue where the quota stopped (remaining topics keep keyword
 labels meanwhile).
 
-**Next:** Stage 5 (Map UI) — blocked on the user's explicit go-ahead.
+**Next:** Stage 6 (weekly digest + Telegram) — blocked on the user's explicit
+go-ahead.

@@ -22,10 +22,14 @@ the shape of the field.
   (fastembed, `BAAI/bge-small-en-v1.5`) stored in Postgres (pgvector).
 - **Constellations** — UMAP reduces the vectors and HDBSCAN clusters them into
   topics; each cluster is a "constellation" on the map.
-- **Trending topics** — cluster growth over time is scored so genuinely rising
-  topics surface to the top.
+- **Trending topics** — each topic's weekly **share of all papers** is scored,
+  so "rising" means growing faster than arXiv itself, not just riding a growing
+  corpus. Partial weeks are never counted as a drop, and topics under 20 papers
+  are shown as "too small" instead of guessed at.
 - **Star-map UI** — an interactive Next.js map where each paper is a star and
-  each topic a constellation.
+  each topic a constellation: pan, zoom, zoom-dependent topic labels, hover for
+  a title, click for the abstract, topic panels with trend sparklines, ranked
+  full-text search, and date/category filters.
 - **Weekly digest** — an LLM (Gemini or Groq free tier) summarises the week's
   papers matched to your interests and sends them to you on Telegram.
 
@@ -138,13 +142,39 @@ status, content-type and body prefix, then retried. Clustering
 prints the number of clusters, sizes, noise % and each cluster's keywords, and
 saves a scatter preview to [`docs/assets/cluster_preview.png`](docs/assets/cluster_preview.png).
 
-### 6. Tests
+### 6. Run the web app locally
+
+The map is a read-only Next.js app that talks to Supabase with the
+**publishable (anon) key** — never the service key.
 
 ```bash
-python -m pytest -q
+cd web
+cp .env.example .env.local     # fill in the two NEXT_PUBLIC_ values
+npm install
+npm run dev                    # http://localhost:3000
 ```
 
-Tests cover parsing, window filtering, dedupe, clustering, trend maths,
+`npm run lint`, `npm run typecheck` and `npm test` are the checks CI runs.
+
+### 7. Deploy the map on Vercel
+
+1. Import the GitHub repo at [vercel.com/new](https://vercel.com/new).
+2. Set **Root Directory** to `web` (Framework preset: Next.js).
+3. Add environment variables for Production and Preview:
+   `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+   (Project Settings → API → *publishable* / anon key).
+4. Deploy. No build command changes are needed; Vercel free tier is enough.
+
+Screenshots will follow once the map is live.
+
+### 8. Tests
+
+```bash
+python -m pytest -q            # pipeline: 213 tests
+cd web && npm test             # web: 24 data-shaping + label tests
+```
+
+Pipeline tests cover parsing, window filtering, dedupe, clustering, trend maths,
 migrations and naming (with Gemini mocked). They never touch the network or the
 database.
 
@@ -165,10 +195,13 @@ constellate/
 │   ├── naming.py             # Stage 4: Gemini topic names
 │   ├── migrate.py            # applies supabase/schema.sql
 │   └── tests/
-├── web/                      # Next.js frontend (Stage 5)
+├── web/                      # Next.js star-map (Stage 5)
+│   ├── app/                  # App Router page, layout, theme
+│   ├── components/           # canvas map, panels, search, filters, header
+│   └── lib/                  # Supabase client, paged loading, pure helpers
 ├── docs/                     # PRD, architecture, data schema, README assets
 ├── supabase/schema.sql       # full database schema
-└── .github/workflows/        # daily ingest on GitHub Actions
+└── .github/workflows/        # ingest/cluster schedules + web CI
 ```
 
 <img src="docs/assets/divider.svg" alt="">
@@ -182,7 +215,7 @@ constellate/
 | 2 | Embed | ✅ |
 | 3 | Cluster (UMAP + HDBSCAN) | ✅ |
 | 4 | Trends + LLM topic names | ✅ |
-| 5 | Map UI | ⬜ |
+| 5 | Map UI | ✅ |
 | 6 | Digest + Telegram | ⬜ |
 | 7 | Polish and deploy | ⬜ |
 

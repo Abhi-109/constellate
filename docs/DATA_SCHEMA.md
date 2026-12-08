@@ -50,6 +50,7 @@ One row per arXiv paper. Written by Stage 1 (ingest), enriched by Stage 2
 | `embedding` | `vector(384)` | NULL until Stage 2 |
 | `topic_id` | `bigint` FK → `topics` | NULL until Stage 3 (NULL = unclustered/noise) |
 | `map_x` / `map_y` | `double precision` | 2-dim UMAP star-map position (Stage 3) |
+| `search_vector` | `tsvector` generated | `to_tsvector('english', title || abstract)`, kept in sync by Postgres (Stage 5) |
 | `created_at` | `timestamptz` | Row insert time |
 | `updated_at` | `timestamptz` | Last upsert |
 
@@ -60,6 +61,7 @@ Indexes:
 - **B-tree** on `published_at` — window queries for trends and digests.
 - **B-tree** on `topic_id` — per-topic star grouping.
 - **GIN** on `categories` — filter by `cs.LG` etc.
+- **GIN** on `search_vector` — ranked full-text search for the star-map.
 - **B-tree** on `created_at` — "what landed recently" queries.
 
 Ingest upserts `on conflict (id) do update` **without** the `embedding` column,
@@ -99,19 +101,32 @@ Indexes: B-tree on `trend_score` (map ordering) and on `parent_topic_id`
 
 `pipeline/trends.py` buckets every clustered paper into ISO weeks starting
 Monday 00:00 UTC (`papers.published_at`), then compares the latest **complete**
-week with the average of the earlier complete weeks:
+week with the average of the earlier complete weeks.
+
+arXiv itself is growing, so the score uses each topic's **share of that week's
+papers** rather than raw counts. Weekly totals went 2,536 → 3,287 → 3,723
+(+47%) over the first three complete weeks; raw counts marked 47 topics
+"rising" and only 8 "fading", which was mostly the corpus growing. Shares make
+"rising" mean *growing faster than arXiv overall* (21 rising / 23 fading):
 
 ```
-prior  = mean(weekly counts of the earlier complete weeks)
-latest = count in the latest complete week
-score  = (latest + 5) / (prior + 5) - 1
+share(week) = topic papers that week / clustered papers that week
+prior       = mean(share of the earlier complete weeks)
+latest      = share in the latest complete week
+score       = (latest + P) / (prior + P) - 1
+P           = 5 / mean weekly clustered total
 ```
 
-The pseudo-count (5) smooths both sides, so a 1 → 3 paper move is +0.33 rather
-than +2.0, while a genuine 40 → 60 rise still stands out. Labels: `rising` at
-score ≥ +0.25, `fading` at ≤ −0.25, otherwise `stable`. A topic with fewer than
-**20** papers in the complete window is not scored at all: `trend_score` is
-NULL and `trend_label` is `too small`.
+`P` is the same five papers' worth of smoothing as before, expressed as a share
+of the average week, so a 1 → 3 paper move in a ~600-paper week is +0.33 rather
+than +2.0, while a genuine 40 → 60 rise still stands out. Shares use the
+clustered total (papers with a `topic_id`), so every week's shares sum to 1.
+Labels: `rising` at score ≥ +0.25, `fading` at ≤ −0.25, otherwise `stable`. A
+topic with fewer than **20** papers in the complete window is not scored at
+all: `trend_score` is NULL and `trend_label` is `too small`.
+
+`topic_weekly` keeps raw counts: they are what the sparklines and the topic
+list show.
 
 **Partial weeks are excluded, never treated as a drop.** The first week is
 partial unless the corpus starts exactly on a Monday; the latest week is
@@ -128,6 +143,13 @@ failed call, a missing API key or invalid JSON simply leaves the keyword label
 in `name`. A topic is only re-sent when it has no LLM name yet or its keywords
 changed a lot (Jaccard overlap below 0.5); `keywords_hash` short-circuits
 unchanged lists, so a weekly re-run does not re-call the API for every topic.
+
+Names are unique. If a generated name is already used by another topic the
+model is asked once more with that name as context; if it still clashes the
+name is deterministically disambiguated (`"Medical Imaging and Reconstruction
+(ct)"`). Duplicate names left by an earlier run are repaired on the next naming
+run — the largest topic keeps the name and the others are renamed — and a final
+pass guarantees uniqueness even when the API is unavailable.
 
 ### `topic_weekly`
 
@@ -149,6 +171,35 @@ topics pointing at the parent, while the papers the sub-run calls noise stay on
 the parent. Children carry their own centroid, keywords and `paper_count`, and
 take part in the same centroid matching as any other topic, so their ids stay
 stable week to week too.
+
+## Public read access (Stage 5)
+
+The star-map ships the publishable (anon) key in the browser, so the anon role
+is treated as untrusted. `schema.sql` gives it exactly three read surfaces:
+
+| Object | anon access | Notes |
+|---|---|---|
+| `topics` | `select` | Policy `topics_public_read`, `using (true)` |
+| `topic_weekly` | `select` | Policy `topic_weekly_public_read`, `using (true)` |
+| `papers_public` (view) | `select` | `id, title, abstract, authors, primary_category, published_at, url, topic_id, map_x, map_y` — no `embedding`, no `search_vector` |
+| `papers`, `user_interests` | none | `select` revoked; RLS on with no policy |
+
+`revoke all` removes insert/update/delete/truncate on every table and sequence
+from `anon` and `authenticated`, and `alter default privileges` keeps future
+tables closed. Privileges are part of the boundary, not just RLS policies.
+
+The view runs with its owner's rights because the owner (`postgres`) owns
+`papers` and is not subject to RLS; `papers` itself is not granted to `anon`, so
+the view's column list is the whole public surface. It is a view with `select`
+only granted, so it cannot be written through.
+
+### `search_papers(query text, max_results int)`
+
+A `stable`, `security definer` SQL function (search path pinned to `public`)
+that anon can execute through PostgREST (`POST /rpc/search_papers`). It joins
+`papers_public` to `papers` for the `search_vector`, ranks with
+`ts_rank`, and returns at most 100 rows of the public columns plus `rank`.
+`websearch_to_tsquery` accepts user-style queries (`"graph neural" -survey`).
 
 ## `user_interests`
 

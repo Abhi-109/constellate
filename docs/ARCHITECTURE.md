@@ -26,14 +26,14 @@ flowchart TD
     CLU -->|"topic_id + topics"| SB
     SB -->|"counts over time"| TRD
     TRD -->|"trend_score"| SB
-    SB -->|"read-only REST"| WEB
+    SB -->|"publishable key + RLS:<br/>topics, topic_weekly, papers_public, search_papers()"| WEB
     SB -->|"this week's papers matching interests"| DIG
     DIG -->|"prompt"| LLM
     LLM -->|"digest markdown"| TG
 ```
 
-Stage 0 (this document, schema, config) feeds everything; Stages 0–4 are built
-and verified, stages 5–7 are not — see the status table in `AGENTS.md`.
+Stage 0 (this document, schema, config) feeds everything; Stages 0–5 are built
+and verified, stages 6–7 are not — see the status table in `AGENTS.md`.
 
 ## Components
 
@@ -45,7 +45,7 @@ and verified, stages 5–7 are not — see the status table in `AGENTS.md`.
 | `pipeline/migrate.py` | GitHub Actions / local | before each pipeline run | applies `supabase/schema.sql` |
 | `pipeline/trends.py` (Stage 4) | GitHub Actions / local | after cluster | `topics.trend_score`, `topics.trend_label`, `topic_weekly` |
 | `pipeline/naming.py` (Stage 4) | GitHub Actions / local | after trends | `topics.name`, `description`, `keywords`, `keywords_hash` |
-| `web/` (Stage 5) | Vercel | on push | none (read-only) |
+| `web/` (Stage 5) | Vercel / local dev | on push | none (read-only, publishable key) |
 | `pipeline/digest.py` (Stage 6) | GitHub Actions | weekly cron | none (Telegram out) |
 
 ## Tech choices and why
@@ -60,6 +60,7 @@ and verified, stages 5–7 are not — see the status table in `AGENTS.md`.
 | **Python 3.11 pipeline as scripts** | Airflow, Prefect, Dagster | Orchestration is a couple of cron jobs — a workflow engine is a heavy dependency we were told to avoid |
 | **GitHub Actions** | cron on a VPS, paid schedulers | Free for public repos, secrets handling built in, manual `workflow_dispatch` for backfills |
 | **Next.js on Vercel** | SvelteKit, plain HTML, Streamlit | Required by spec; free tier, SSR for fast first paint, easy env var plumbing |
+| **Canvas + `d3-zoom`** | SVG per point, deck.gl | 12,500 DOM nodes would crawl; a canvas draws the whole sky in a few batches, while `d3-zoom` gives wheel/pinch pan and zoom with inertia for ~10 kB instead of a WebGL framework |
 | **Gemini *or* Groq free API** | OpenAI, local LLM | Free tiers only per constraints; both have generous free quotas; a single adapter keeps the swap cheap |
 | **Telegram Bot API** | email, Slack, Discord | Free, no approval flow, simple `sendMessage`, good mobile UX for a weekly digest |
 | **Dedupe by normalised arXiv ID** | dedupe by title hash | arXiv IDs are stable; version suffixes (`v1`, `v2`) are stripped so revisions don't create duplicate rows |
@@ -117,19 +118,57 @@ and verified, stages 5–7 are not — see the status table in `AGENTS.md`.
   UTC weeks. The first week is partial unless the corpus starts on a Monday,
   and the latest week is partial if it has not elapsed or the corpus stops
   before its Sunday — partial weeks are excluded rather than counted as a drop.
-  The score is `(latest + 5) / (mean(earlier) + 5) - 1`; topics under 20 papers
-  are labelled `too small` instead of scored.
+  The score compares **shares of each week's papers** (not raw counts, since the
+  corpus itself grew 47% over three weeks): `(latest_share + P) / (prior_share +
+  P) - 1` with `P = 5 / mean weekly total`; topics under 20 papers are labelled
+  `too small` instead of scored.
 - **LLM naming is optional and cached:** Gemini is called only for topics with
   no LLM name or substantially changed keywords, with a delay between calls and
   exponential backoff on 429. A missing key, failed call or invalid JSON keeps
   the keyword label — naming never fails the pipeline.
 - **No secrets in code:** everything comes from env vars / GitHub Secrets.
+- **Unique topic names:** a name that clashes is re-requested once with the
+  clash as context and otherwise disambiguated deterministically, so the map
+  never shows two identical constellations.
+
+## Frontend (Stage 5)
+
+`web/` is a Next.js App Router app (TypeScript) with no server-side data
+access: the browser talks to Supabase with the **publishable key**, and RLS is
+the authorisation boundary.
+
+- **Data loading** — `lib/data.ts` pages `papers_public` in 1,000-row requests
+  (~13 requests for 12,500 papers) and caches the corpus in a module-level
+  promise, so panels, filters and search never refetch it. `topics` and
+  `topic_weekly` are small single requests.
+- **Rendering** — one `<canvas>` with `d3-zoom` for pan/pinch/zoom. Stars are
+  batched by topic and twinkle phase; ~760 `fillStyle` changes per frame draw
+  the whole sky, instead of 12,500 DOM nodes. Unclustered papers are a single
+  faint group. Device pixel ratio is capped at 2.
+- **Labels** — topic centroids are projected to screen space and placed
+  greedily by paper count in `lib/labels.ts`: ~18 names zoomed out, up to 110
+  when zoomed in, and any label that would overlap one already placed is
+  dropped. Children of a split inherit their parent's hue.
+- **Panels** — a side panel (bottom sheet on mobile) shows either the trending
+  list, a topic (description, trend + sparkline, latest papers) or a paper
+  (authors, abstract, arXiv link, topic). Clicking a trending topic flies the
+  map to its centroid; search results fly to their star and ring it.
+- **Search** — debounced `search_papers` RPC, keyboard-navigable listbox.
+- **Accessibility** — every control is a button/input with an accessible name,
+  the canvas is focusable (arrows pan, +/- zoom, 0 resets), the sparkline and
+  canvas expose text alternatives, and `prefers-reduced-motion` disables the
+  twinkle and the fly-to animation.
+- **Tests/CI** — `vitest` covers the pure data-shaping (`lib/stars.ts`) and
+  label-collision (`lib/labels.ts`) logic; `.github/workflows/web.yml` runs
+  lint, typecheck and tests.
 
 ## Security
 
-- The service role key is server-side only (pipeline + Actions). It is never
-  sent to the browser.
+- The service role key and `SUPABASE_DB_URL` are server-side only (pipeline +
+  Actions). They are never imported into `web/`.
 - RLS is enabled on every table; the service role bypasses it. The star-map
-  (Stage 5) will use the anon key with a read-only policy, or server-side
-  fetching — decided in Stage 5.
-- `.env` is git-ignored; `.env.example` contains names only.
+  uses the publishable key, which can **SELECT** only `topics`, `topic_weekly`
+  and the `papers_public` view, plus execute `search_papers`. All write
+  privileges are revoked from `anon`/`authenticated`, including future tables.
+- `.env` is git-ignored; `.env.example` and `web/.env.example` contain names
+  only.
